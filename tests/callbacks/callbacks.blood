@@ -1,0 +1,262 @@
+/// Storage in memory, written as C functions: what `offline_protocol.Storage` asks for, whole.
+///
+/// It forgets everything when the process ends, so it's for tests. Everything lives in C memory
+/// behind `ctx`, because that is all a C callback gets, and a lock guards it, because the engine
+/// calls from any thread.
+namespace callbacks
+
+/// What `ctx` points at. The lock comes after it, at `LOCK_OFFSET`.
+@derive(Copy)
+@repr(C)
+pub struct State {
+    pub head: u64 = 0
+    pub entries: u64 = 0
+    pub events: u64 = 0
+    pub notifies: u64 = 0
+    pub drops: u64 = 0
+    pub handed_out: u64 = 0
+}
+
+const LOCK_OFFSET: u64 = 64
+/// Room for a `pthread_mutex_t` on every system the SDK has a desktop library for.
+const STATE_SIZE: u64 = 192
+
+@derive(Copy)
+@repr(C)
+priv struct Node {
+    priv next: u64
+    priv key_type: u64
+    priv key_id: u64
+    priv data: u64
+    priv len: u64
+}
+
+pub extern service Ops {
+    fn calloc(count: std.ffi.CSize, size: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "calloc";
+    fn free(p: std.ffi.MutPtr<u8>) = "free";
+    fn strdup(s: std.ffi.CStr) -> std.ffi.MutPtr<u8> = "strdup";
+    fn strcmp(a: std.ffi.CStr, b: std.ffi.MutPtr<u8>) -> i32 = "strcmp";
+    fn strlen(s: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "strlen";
+    fn copy_in(to: std.ffi.MutPtr<u8>, from: std.ffi.Ptr<u8>, len: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn copy_slice(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.MutPtr<u8>, len: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn mutex_init(m: std.ffi.MutPtr<u8>, attr: Option<std.ffi.Ptr<u8>>) -> i32 = "pthread_mutex_init";
+    fn mutex_lock(m: std.ffi.MutPtr<u8>) -> i32 = "pthread_mutex_lock";
+    fn mutex_unlock(m: std.ffi.MutPtr<u8>) -> i32 = "pthread_mutex_unlock";
+
+    @c_symbol("callbacks_store")
+    fn store_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.CStr, Option<std.ffi.Ptr<u8>>, std.ffi.CSize) -> i32>;
+    @c_symbol("callbacks_load")
+    fn load_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.CStr, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("callbacks_remove")
+    fn remove_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.CStr) -> i32>;
+    @c_symbol("callbacks_list_keys")
+    fn list_keys_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u64>) -> i32>;
+    @c_symbol("callbacks_release")
+    fn release_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, std.ffi.CSize) -> ()>;
+    @c_symbol("callbacks_drop")
+    fn drop_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("callbacks_event")
+    fn event_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr) -> ()>;
+    @c_symbol("callbacks_notify")
+    fn notify_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+// --- the state behind ctx ---------------------------------------------------------------------
+
+priv fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+priv fn at(address: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(address) }
+priv fn state_at(address: u64) -> std.ffi.MutPtr<State> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(address) }
+priv fn node_at(address: u64) -> std.ffi.MutPtr<Node> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(address) }
+priv fn address_of(ctx: Option<std.ffi.Ptr<u8>>) -> u64 { match ctx { .Some(p) => p.raw(), .None => 0 } }
+
+/// A new, empty state. The test that makes it frees it with [[free_state]].
+pub fn new_state() -> std.ffi.Ptr<u8> needs { Ops, std.Unsafe } {
+    let p = Ops.calloc(size(1), size(STATE_SIZE))
+    let _ = Ops.mutex_init(at(p.raw() + LOCK_OFFSET), .None)
+    std.ffi.Ptr.from_raw(p.raw())
+}
+
+pub fn read_state(ctx: std.ffi.Ptr<u8>) -> State needs { std.Unsafe } { state_at(ctx.raw()).read() }
+
+pub fn free_state(ctx: std.ffi.Ptr<u8>) needs { Ops, std.Unsafe } {
+    let next = read_state(ctx).head
+    while next != 0 {
+        let node = node_at(next).read()
+        free_node(next, node)
+        next = node.next
+    }
+    Ops.free(at(ctx.raw()))
+}
+
+priv fn free_node(address: u64, node: Node) needs { Ops, std.Unsafe } {
+    Ops.free(at(node.key_type))
+    Ops.free(at(node.key_id))
+    Ops.free(at(node.data))
+    Ops.free(at(address))
+}
+
+/// Runs `body` on the state with the lock held, and writes back what it changed.
+priv fn with_state<R>(ctx: Option<std.ffi.Ptr<u8>>, body: (mut State) -> R) -> R needs { Ops, std.Unsafe } {
+    let address = address_of(ctx)
+    let lock = at(address + LOCK_OFFSET)
+    let _ = Ops.mutex_lock(lock)
+    let state = state_at(address).read()
+    let result = body(mut state)
+    state_at(address).write(state)
+    let _ = Ops.mutex_unlock(lock)
+    result
+}
+
+/// The address of the node for a key, or 0.
+priv fn find(state: State, key_type: std.ffi.CStr, key_id: std.ffi.CStr) -> u64 needs { Ops, std.Unsafe } {
+    let next = state.head
+    while next != 0 {
+        let node = node_at(next).read()
+        if Ops.strcmp(key_type, at(node.key_type)) == 0 && Ops.strcmp(key_id, at(node.key_id)) == 0 { return next }
+        next = node.next
+    }
+    0
+}
+
+/// A copy of `len` bytes. Never null, also for 0 bytes: null means the key isn't there.
+priv fn duplicate(from: u64, len: u64) -> u64 needs { Ops, std.Unsafe } {
+    let copy = Ops.calloc(size(1), size(len + 1))
+    if len > 0 { let _ = Ops.copy_in(copy, std.ffi.Ptr.from_raw(from), size(len)) }
+    copy.raw()
+}
+
+// --- the C functions --------------------------------------------------------------------------
+
+@c_fn("callbacks_store")
+pub fn store(ctx: Option<std.ffi.Ptr<u8>>, key_type: std.ffi.CStr, key_id: std.ffi.CStr, data: Option<std.ffi.Ptr<u8>>, len: std.ffi.CSize) -> i32 {
+    provide { std.Unsafe, Ops } {
+        with_state(ctx, { mut state =>
+            let copy = duplicate(address_of(data), len.to_u64())
+            let found = find(state, key_type, key_id)
+            if found != 0 {
+                let node = node_at(found).read()
+                Ops.free(at(node.data))
+                node_at(found).write(Node { data: copy, len: len.to_u64(), ..node })
+            } else {
+                let made = Ops.calloc(size(1), size(std.mem.size_of<Node>()))
+                node_at(made.raw()).write(Node {
+                    next: state.head,
+                    key_type: Ops.strdup(key_type).raw(),
+                    key_id: Ops.strdup(key_id).raw(),
+                    data: copy,
+                    len: len.to_u64(),
+                })
+                state.head = made.raw()
+                state.entries += 1
+            }
+            offline_protocol.STORAGE_OK
+        })
+    }
+}
+
+@c_fn("callbacks_load")
+pub fn load(ctx: Option<std.ffi.Ptr<u8>>, key_type: std.ffi.CStr, key_id: std.ffi.CStr, out_data: std.ffi.MutPtr<u64>, out_len: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe, Ops } {
+        with_state(ctx, { mut state =>
+            let found = find(state, key_type, key_id)
+            if found == 0 {
+                out_data.write(0)
+                out_len.write(0)
+            } else {
+                let node = node_at(found).read()
+                out_data.write(duplicate(node.data, node.len))
+                out_len.write(node.len)
+                state.handed_out += 1
+            }
+            offline_protocol.STORAGE_OK
+        })
+    }
+}
+
+@c_fn("callbacks_remove")
+pub fn remove(ctx: Option<std.ffi.Ptr<u8>>, key_type: std.ffi.CStr, key_id: std.ffi.CStr) -> i32 {
+    provide { std.Unsafe, Ops } {
+        with_state(ctx, { mut state =>
+            let found = find(state, key_type, key_id)
+            if found != 0 {
+                let node = node_at(found).read()
+                if state.head == found {
+                    state.head = node.next
+                } else {
+                    let before = state.head
+                    while node_at(before).read().next != found { before = node_at(before).read().next }
+                    node_at(before).write(Node { next: node.next, ..node_at(before).read() })
+                }
+                free_node(found, node)
+                state.entries -= 1
+            }
+            offline_protocol.STORAGE_OK
+        })
+    }
+}
+
+@c_fn("callbacks_list_keys")
+pub fn list_keys(ctx: Option<std.ffi.Ptr<u8>>, key_type: std.ffi.CStr, out_json: std.ffi.MutPtr<u64>, out_len: std.ffi.MutPtr<u64>) -> i32 {
+    provide { std.Unsafe, Ops } {
+        with_state(ctx, { mut state =>
+            let ids: Vec<str> = []
+            let next = state.head
+            while next != 0 {
+                let node = node_at(next).read()
+                if Ops.strcmp(key_type, at(node.key_type)) == 0 {
+                    let len = Ops.strlen(at(node.key_id))
+                    let id: Vec<u8> = Vec.filled(len.to_u64(), 0)
+                    if len.to_u64() > 0 { let _ = Ops.copy_out(mut id.items.slice_mut(0, len.to_u64()), at(node.key_id), len) }
+                    ids.push(std.text.from_utf8_lossy(id))
+                }
+                next = node.next
+            }
+            let json = std.bytes.of_str(std.json.encode(ids))
+            let copy = Ops.calloc(size(1), size(json.len()))
+            let _ = Ops.copy_slice(copy, json, size(json.len()))
+            out_json.write(copy.raw())
+            out_len.write(json.len())
+            state.handed_out += 1
+            offline_protocol.STORAGE_OK
+        })
+    }
+}
+
+@c_fn("callbacks_release")
+pub fn release(ctx: Option<std.ffi.Ptr<u8>>, data: Option<std.ffi.Ptr<u8>>, _len: std.ffi.CSize) {
+    provide { std.Unsafe, Ops } {
+        with_state(ctx, { mut state => state.handed_out -= 1 })
+        Ops.free(at(address_of(data)))
+    }
+}
+
+@c_fn("callbacks_drop")
+pub fn dropped(ctx: Option<std.ffi.Ptr<u8>>) {
+    provide { std.Unsafe, Ops } { with_state(ctx, { mut state => state.drops += 1 }) }
+}
+
+@c_fn("callbacks_event")
+pub fn event(ctx: Option<std.ffi.Ptr<u8>>, json: std.ffi.CStr) {
+    let text = json.to_str() ?? ""
+    if !text.starts_with("{\"type\":") { return }
+    provide { std.Unsafe, Ops } { with_state(ctx, { mut state => state.events += 1 }) }
+}
+
+@c_fn("callbacks_notify")
+pub fn notify(ctx: Option<std.ffi.Ptr<u8>>) {
+    provide { std.Unsafe, Ops } { with_state(ctx, { mut state => state.notifies += 1 }) }
+}
+
+/// The functions above as the SDK wants them.
+pub fn storage(ctx: std.ffi.Ptr<u8>) -> offline_protocol.Storage needs { Ops } {
+    offline_protocol.Storage {
+        ctx,
+        store: Ops.store_fn(),
+        load: Ops.load_fn(),
+        remove: Ops.remove_fn(),
+        list_keys: Ops.list_keys_fn(),
+        release: Ops.release_fn(),
+        drop: Ops.drop_fn(),
+    }
+}

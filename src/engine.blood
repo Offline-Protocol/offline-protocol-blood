@@ -1,0 +1,83 @@
+/// The engine: opening it, calling it and reading its events.
+namespace offline_protocol
+
+/// A running instance of the protocol. Close it exactly once, usually with `defer engine.close()`.
+///
+/// It can be used from any thread. It opens no sockets and touches no radio: the program moves
+/// the bytes (the `ble_`, `wifi_direct_`, `internet_`, `reticulum_` and `nostr_` methods) and
+/// calls `process` on a timer.
+pub linear struct Engine { priv raw: u64 }
+
+/// Opens an engine. Give it storage with `initialize_mls_with_file_stores` before `start`.
+pub fn Engine.open(config: ProtocolConfig) -> Engine needs { Native } fails { Error } {
+    let out = Slot { address: 0 }
+    let err = no_error()
+    let status = provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(std.json.encode(config)) catch { std.Malformed { .. } => fail nul_in("config") }
+        Native.create(text, mut out, mut err)
+    }
+    if status != 0 { fail take_error(status, mut err) }
+    if out.address == 0 { fail Error.UnexpectedResult("create: no engine") }
+    Engine { raw: out.address }
+}
+
+/// Frees the engine. No other thread may still be using it. Call `stop` first.
+pub fn Engine.close(move engine: Engine) needs { Native } {
+    let Engine { raw } = move engine
+    Native.free(Address { raw })
+}
+
+priv fn nul_in(what: str) -> Error { Error.InvalidArgument("$what contains a NUL") }
+
+/// Calls a method by its name in the SDK's local API, such as `"get_state"`, `"data.list_docs"`
+/// or `"services.discover_services"`. Takes and returns JSON.
+///
+/// Every method has a typed function, so this is only for one that a newer library has added.
+pub fn Engine.call(engine: Engine, method: str, params: str = "{}") -> str needs { Native } fails { Error } {
+    let out = Slot { address: 0 }
+    let err = no_error()
+    let status = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(method) catch { std.Malformed { .. } => fail nul_in("method") }
+        let body = std.ffi.CStr.from_str(params) catch { std.Malformed { .. } => fail nul_in("params") }
+        Native.call(Address { raw: engine.raw }, name, body, mut out, mut err)
+    }
+    if status != 0 { fail take_error(status, mut err) }
+    take_text(out.address) ?? "null"
+}
+
+/// Like [[Engine.call]], for the functions that need no engine.
+pub fn call_static(method: str, params: str = "{}") -> str needs { Native } fails { Error } {
+    let out = Slot { address: 0 }
+    let err = no_error()
+    let status = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(method) catch { std.Malformed { .. } => fail nul_in("method") }
+        let body = std.ffi.CStr.from_str(params) catch { std.Malformed { .. } => fail nul_in("params") }
+        Native.call_static(name, body, mut out, mut err)
+    }
+    if status != 0 { fail take_error(status, mut err) }
+    take_text(out.address) ?? "null"
+}
+
+/// One engine event, as the JSON the engine wrote.
+@derive(Eq)
+pub struct Event { pub json: str }
+
+/// The event's `type`, such as `"message_received"`.
+pub fn Event.kind(e: Event) -> str { e.text("type") ?? "" }
+
+/// A top-level string field, or `.None` when it's missing or isn't a string.
+pub fn Event.text(e: Event, key: str) -> Option<str> {
+    std.json.Cursor.new(std.bytes.of_str(e.json)).opt_str(key) ?? .None
+}
+
+/// Reads the event as `T`, a type that derives `std.Json`. Fields `T` doesn't have are skipped.
+pub fn Event.decode<T: std.Json>(e: Event) -> T fails { std.json.Bad } { std.json.decode<T>(e.json)? }
+
+/// Takes the oldest event, or `.None` when there isn't one. The engine keeps the newest 1000.
+pub fn Engine.poll_event(engine: Engine) -> Option<Event> needs { Native } {
+    let .Some(text) = Native.poll_event(Address { raw: engine.raw }) else { return .None }
+    match take_text(text.raw) {
+        .Some(json) => .Some(Event { json: json.clone() }),
+        .None => .None,
+    }
+}

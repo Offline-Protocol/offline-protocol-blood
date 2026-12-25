@@ -1,0 +1,10 @@
+/// The C callbacks, tested the way a program that depends on `offline_protocol` uses them.
+Package {
+    name: "callbacks"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [Dep { name: "offline_protocol", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["callbacks_*", "calloc", "free", "strdup", "strcmp", "strlen", "memcpy", "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_unlock"]
+    }
+}

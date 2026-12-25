@@ -1,0 +1,104 @@
+/// The parts of the C API that take C functions: event and transport callbacks, and storage of
+/// your own. Most programs need none of them: poll events with [[Engine.poll_event]], drain the
+/// transports on a timer, and keep state with `initialize_mls_with_file_stores`.
+///
+/// The functions are your own `@c_fn`s. The engine calls them from any thread, in the middle of
+/// an engine call, so they must not call the engine again: copy what you're given and return.
+/// `drop(ctx)` runs exactly once, when the library lets go of `ctx`, also when a call here fails.
+namespace offline_protocol
+
+/// The transports that say when they have something to send. The internet one has to be polled.
+@derive(Copy, Eq)
+pub enum NotifyingTransport { Ble, WifiDirect, Reticulum, Nostr }
+
+/// Calls `on_event(ctx, event_json)` for every event, or stops doing so with `.None`. Events are still queued for
+/// [[Engine.poll_event]] either way. The text is only valid during the call.
+pub fn Engine.set_event_callback(
+    engine: Engine,
+    on_event: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr) -> ()>>,
+    drop: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>> = .None,
+    ctx: Option<std.ffi.Ptr<u8>> = .None,
+) needs { Native } fails { Error } {
+    let err = no_error()
+    let status = Native.set_event_callback(Address { raw: engine.raw }, on_event, drop, ctx, mut err)
+    if status != 0 { fail take_error(status, mut err) }
+}
+
+/// Calls `notify(ctx)` when `transport` has something to send, or stops doing so with `.None`.
+pub fn Engine.set_transport_callback(
+    engine: Engine,
+    transport: NotifyingTransport,
+    notify: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>,
+    drop: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>> = .None,
+    ctx: Option<std.ffi.Ptr<u8>> = .None,
+) needs { Native } fails { Error } {
+    let number: i32 = match transport { .Ble => 0, .WifiDirect => 1, .Reticulum => 2, .Nostr => 3 }
+    let err = no_error()
+    let status = Native.set_transport_callback(Address { raw: engine.raw }, number, notify, drop, ctx, mut err)
+    if status != 0 { fail take_error(status, mut err) }
+}
+
+/// What a storage function returns.
+pub const STORAGE_OK: i32 = 0
+pub const STORAGE_STORE_FAILED: i32 = 1
+/// The read failed and may work later: a locked keystore, say.
+pub const STORAGE_LOAD_FAILED: i32 = 2
+pub const STORAGE_DELETE_FAILED: i32 = 3
+pub const STORAGE_KEY_NOT_FOUND: i32 = 4
+/// Only for a record that no later launch can read. The engine replaces the protocol-state key
+/// when it hears this, which strands everything sealed with the old one.
+pub const STORAGE_CORRUPTED_DATA: i32 = 5
+
+/// Storage of your own (`OfflineProtocolStorage`), such as the system's keystore.
+///
+/// `load` answers a key that was never written with `STORAGE_OK` and a null buffer. `list_keys`
+/// answers a JSON array of strings. The library copies those buffers and hands them back to
+/// `release`. The protocol-state `load` must check the stored size first and never return more
+/// than 8 MiB. Try a new one out with [[run_storage_conformance]].
+@derive(Copy)
+@repr(C)
+pub struct Storage {
+    pub ctx: std.ffi.Ptr<u8>
+    /// `(ctx, key_type, key_id, data, len)`
+    pub store: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.CStr, Option<std.ffi.Ptr<u8>>, std.ffi.CSize) -> i32>
+    /// `(ctx, key_type, key_id, out_data, out_len)`: `out_data` takes the address of the buffer.
+    pub load: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.CStr, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u64>) -> i32>
+    /// `(ctx, key_type, key_id)`: removing a key that isn't there succeeds.
+    pub remove: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.CStr) -> i32>
+    /// `(ctx, key_type, out_json, out_len)`: `out_json` takes the address of the buffer.
+    pub list_keys: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr, std.ffi.MutPtr<u64>, std.ffi.MutPtr<u64>) -> i32>
+    /// `(ctx, data, len)`: frees a buffer from `load` or `list_keys`.
+    pub release: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, std.ffi.CSize) -> ()>
+    /// `(ctx)`
+    pub drop: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>
+}
+
+/// Attaches storage of your own, before `start`: `secure` for key material, `state` for the rest.
+pub fn Engine.initialize_mls(engine: Engine, secure: Storage, state: Storage) needs { Native } fails { Error } {
+    let err = no_error()
+    let status = Native.initialize_mls(Address { raw: engine.raw }, secure, state, mut err)
+    if status != 0 { fail take_error(status, mut err) }
+}
+
+@derive(Eq, std.Json)
+pub struct ConformanceFailure {
+    pub check: str
+    pub detail: str
+}
+
+/// The storage works when `failures` is empty.
+@derive(Eq, std.Json)
+pub struct ConformanceReport {
+    pub passed: Vec<str>
+    pub failures: Vec<ConformanceFailure>
+}
+
+/// Runs the SDK's checks against `storage`. It writes and deletes keys of its own, so use a
+/// scratch instance.
+pub fn run_storage_conformance(storage: Storage) -> ConformanceReport needs { Native } fails { Error } {
+    let out = Slot { address: 0 }
+    let err = no_error()
+    let status = Native.run_storage_conformance(storage, mut out, mut err)
+    if status != 0 { fail take_error(status, mut err) }
+    decode_result("run_storage_conformance", take_text(out.address) ?? "null")?
+}

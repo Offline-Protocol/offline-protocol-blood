@@ -1,0 +1,26 @@
+/// The Offline Protocol SDK from Blood, over the SDK's C API.
+///
+/// Needs the native library `offline_protocol_uniffi`, at the version in `SDK_VERSION`.
+/// `scripts/fetch-native.sh` puts it in `vendor/lib`, or in a folder you name.
+Package {
+    name: "offline_protocol"
+    version: "0.36.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Clock]
+    ffi: Ffi {
+        symbols: ["offline_protocol_*", "strlen", "memcpy"]
+        macos: Link {
+            libs: ["offline_protocol_uniffi"]
+            ld_flags: [
+                "-Lvendor/lib",
+                "-Wl,-rpath,@loader_path",
+                "-Wl,-rpath,@loader_path/lib",
+                "-Wl,-rpath,/usr/local/lib",
+            ]
+        }
+        linux: Link {
+            libs: ["offline_protocol_uniffi"]
+            ld_flags: ["-Lvendor/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+    }
+}

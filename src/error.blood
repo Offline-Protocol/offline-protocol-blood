@@ -1,0 +1,67 @@
+/// Why a call to the engine produced no result.
+namespace offline_protocol
+
+/// `Refused` is the engine saying no, and is the one to handle by `kind`. The other cases mean
+/// the call itself was wrong, or that these bindings and the native library don't match.
+@derive(Eq)
+pub enum Error {
+    /// The engine refused. `code` is the variant's position in the SDK's `ProtocolError`, and
+    /// `kind` is `.Unknown` when the library is newer than these bindings.
+    Refused { kind: ErrorKind, code: i32, message: str }
+    /// Text with a NUL in it, or parameters that aren't JSON.
+    InvalidArgument { message: str }
+    /// The library has no such method.
+    MethodNotFound { message: str }
+    /// The parameters are JSON, but don't fit the method.
+    InvalidParams { message: str }
+    /// The library failed inside.
+    Internal { message: str }
+    /// The library answered, and the answer isn't what these bindings expect.
+    UnexpectedResult { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Refused { message, .. } => message.clone(),
+        .InvalidArgument(message) => message.clone(),
+        .MethodNotFound(message) => message.clone(),
+        .InvalidParams(message) => message.clone(),
+        .Internal(message) => message.clone(),
+        .UnexpectedResult(message) => message.clone(),
+    }
+}
+
+/// The engine's own reason, or `.None` when the engine wasn't what refused.
+pub fn Error.kind(e: Error) -> Option<ErrorKind> {
+    match e {
+        .Refused { kind, .. } => .Some(kind),
+        _ => .None,
+    }
+}
+
+/// One line for a person, such as `MlsNotInitialized: MLS not initialized`.
+pub fn Error.format(e: Error) -> str {
+    match e {
+        .Refused { kind, message, .. } => "${kind.name()}: $message",
+        .InvalidArgument(message) => "invalid argument: $message",
+        .MethodNotFound(message) => "method not found: $message",
+        .InvalidParams(message) => "invalid parameters: $message",
+        .Internal(message) => "internal failure: $message",
+        .UnexpectedResult(message) => "unexpected result: $message",
+    }
+}
+
+/// Turns what C wrote into an `Error`, and frees C's strings.
+priv fn take_error(status: i32, mut raw: RawError) -> Error needs { Native } {
+    let message = copy_text(raw.message) ?? ""
+    let variant = copy_text(raw.variant) ?? ""
+    let code = raw.code
+    Native.error_clear(mut raw)
+    match status {
+        1 => Error.Refused { kind: error_kind_of(variant), code, message },
+        2 => Error.InvalidArgument(message),
+        3 => Error.MethodNotFound(message),
+        4 => Error.InvalidParams(message),
+        _ => Error.Internal(message),
+    }
+}

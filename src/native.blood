@@ -1,0 +1,71 @@
+/// The SDK's C API (`offline_protocol.h`), declared once and kept private.
+///
+/// Nothing here needs `std.Unsafe`, because a package that is fetched as a dependency can never
+/// hold it. That is why C writes only into word-sized slots, and why text is copied out with
+/// `strlen` and `memcpy` instead of being read through a pointer.
+namespace offline_protocol
+
+/// A pointer the library handed out: an engine or a string.
+@derive(Copy)
+@repr(transparent)
+priv struct Address { priv raw: u64 }
+
+/// Where C writes a pointer result (`char **`, `OfflineProtocolHandle **`).
+@derive(Copy)
+@repr(C)
+priv struct Slot { priv address: u64 }
+
+/// `OfflineProtocolError`. The library writes it only when a call fails.
+@derive(Copy)
+@repr(C)
+priv struct RawError {
+    priv status: i32
+    priv code: i32
+    priv variant: u64
+    priv message: u64
+}
+
+/// The native library. Provide it once, at a program's root or in a test:
+/// `provide { offline_protocol.Native } { .. }`.
+///
+/// An engine may be used from any thread, so the service is `shareable`.
+pub shareable extern service Native {
+    priv fn version() -> std.ffi.CStr = "offline_protocol_version";
+    priv fn create(config: std.ffi.CStr, mut out: Slot, mut err: RawError) -> i32 = "offline_protocol_create";
+    priv fn free(engine: Address) = "offline_protocol_free";
+    priv fn call(engine: Address, method: std.ffi.CStr, params: std.ffi.CStr, mut out: Slot, mut err: RawError) -> i32 = "offline_protocol_call";
+    priv fn call_static(method: std.ffi.CStr, params: std.ffi.CStr, mut out: Slot, mut err: RawError) -> i32 = "offline_protocol_call_static";
+    priv fn poll_event(engine: Address) -> Option<Address> = "offline_protocol_poll_event";
+    priv fn set_event_callback(engine: Address, on_event: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, std.ffi.CStr) -> ()>>, drop: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, ctx: Option<std.ffi.Ptr<u8>>, mut err: RawError) -> i32 = "offline_protocol_set_event_callback";
+    priv fn set_transport_callback(engine: Address, transport: i32, notify: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, drop: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, ctx: Option<std.ffi.Ptr<u8>>, mut err: RawError) -> i32 = "offline_protocol_set_transport_callback";
+    priv fn initialize_mls(engine: Address, secure: Storage, state: Storage, mut err: RawError) -> i32 = "offline_protocol_initialize_mls";
+    priv fn run_storage_conformance(storage: Storage, mut out: Slot, mut err: RawError) -> i32 = "offline_protocol_run_storage_conformance";
+    priv fn string_free(text: Address) = "offline_protocol_string_free";
+    priv fn error_clear(mut err: RawError) = "offline_protocol_error_clear";
+    priv fn strlen(text: Address) -> std.ffi.CSize = "strlen";
+    priv fn memcpy(@ptr mut out: [u8], from: Address, len: std.ffi.CSize) -> Option<Address> = "memcpy";
+}
+
+/// Copies a string the library still owns. `.None` for a null pointer.
+priv fn copy_text(address: u64) -> Option<str> needs { Native } {
+    if address == 0 { return .None }
+    let from = Address { raw: address }
+    let len = Native.strlen(from)
+    let bytes: Vec<u8> = Vec.filled(len.to_u64(), 0)
+    if bytes.len() > 0 {
+        let _ = Native.memcpy(mut bytes.items.slice_mut(0, bytes.len()), from, len)
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Copies a string the library gave us, then frees the original.
+priv fn take_text(address: u64) -> Option<str> needs { Native } {
+    let text = copy_text(address)
+    if address != 0 { Native.string_free(Address { raw: address }) }
+    text
+}
+
+priv fn no_error() -> RawError { RawError { status: 0, code: -1, variant: 0, message: 0 } }
+
+/// The version of the native library that is loaded, such as `"0.36.0"`.
+pub fn version() -> str needs { Native } { Native.version().to_str() ?? "" }

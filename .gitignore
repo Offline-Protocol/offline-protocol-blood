@@ -1,0 +1,5 @@
+# The native library: scripts/fetch-native.sh puts it here.
+/vendor/
+.blood/
+/build/
+__pycache__/

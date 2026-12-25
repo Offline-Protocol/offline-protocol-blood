@@ -1,0 +1,178 @@
+/// The engine from the outside: refusals, events, bytes, and two engines talking to each other.
+namespace offline_protocol
+
+const EXPECTED_VERSION: str = "0.36.0"
+
+test "the loaded library is the one these bindings were generated for" {
+    provide { Native } {
+        assert version() == EXPECTED_VERSION
+    }
+}
+
+test "a refusal names the engine's reason" {
+    provide { Native } {
+        let engine = Engine.open(test_config("refusal"))?
+        defer engine.close()
+        assert engine.get_state()? == .Stopped
+        let result = try engine.mls_generate_key_package()
+        assert result.is_err()
+        if result is .Err(e) {
+            assert e.kind() == Option<ErrorKind>.Some(.MlsNotInitialized)
+            assert e.message().len() > 0
+            assert e.format().starts_with("MlsNotInitialized: ")
+        }
+    }
+}
+
+test "mistakes in the call itself are told apart from refusals" {
+    provide { Native } {
+        let engine = Engine.open(test_config("mistakes"))?
+        defer engine.close()
+        assert (try engine.call("nope")) is .Err(.MethodNotFound(_))
+        assert (try engine.call("block_user", "{\"nope\":1}")) is .Err(.InvalidParams(_))
+        assert (try engine.call("block_user", "not json")) is .Err(.InvalidArgument(_))
+        assert (try engine.call("get_state\0")) is .Err(.InvalidArgument(_))
+    }
+}
+
+test "a configuration the engine can't use is refused, not opened" {
+    provide { Native } {
+        let config = ProtocolConfig { app_label: "", ..test_config("bad") }
+        let result = try Engine.open(config)
+        match move result {
+            .Ok(engine) => {
+                engine.close()
+                assert false
+            },
+            .Err(e) => { assert e.message().len() > 0 },
+        }
+    }
+}
+
+test "an unset optional is left out, so the engine's own default applies" {
+    let json = std.json.encode(test_config("defaults"))
+    assert json.contains("\"require_encryption\":true")
+    assert !json.contains("max_group_members")
+    assert !json.contains("null")
+    assert std.json.encode(SendMessageOptions { ephemeral: .Some(false) }) == "{\"ephemeral\":false}"
+}
+
+test "text keeps its quotes, newlines and emoji on the way through" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("offline-protocol")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let engine = open_started(dir.path(), "text")?
+        defer engine.close()
+        let text = "say \"hi\" \\ \n\t 🩸 \u{0001}"
+        Data.create_doc(engine, "space", "doc")?
+        Data.text_insert(engine, "space", "doc", "body", 0, text)?
+        assert Data.text_value(engine, "space", "doc", "body")? == text
+        assert Data.list_docs(engine, "space")? == ["doc"]
+        Data.counter_increment(engine, "space", "doc", "hits", 2.5)?
+        assert Data.counter_value(engine, "space", "doc", "hits")? == 2.5
+        assert Data.map_get_json(engine, "space", "doc", "map", "missing")? is .None
+    }
+}
+
+test "every byte value survives signing and identity export" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("offline-protocol")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let engine = open_started(dir.path(), "bytes")?
+        defer engine.close()
+        let data: Vec<u8> = []
+        for i in 0u64..256 { data.push(i.to_u8()) }
+        let key = engine.get_identity_public_key()?
+        let signature = engine.sign_data(data)?
+        assert key.len() == 32 && signature.len() == 64
+        assert engine.verify_signature(key, data, signature)?
+        data[0] = 1
+        assert !engine.verify_signature(key, data, signature)?
+        let address = engine.local_address()? ?? ""
+        assert address.starts_with("off1")
+        assert derive_address(key)? == address
+    }
+}
+
+test "an invite reads back as its record" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("offline-protocol")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let engine = open_started(dir.path(), "invite")?
+        defer engine.close()
+        let invite = parse_invite(engine.create_invite(.Some("Ada"), true)?)?
+        assert invite.address == (engine.local_address()? ?? "")
+        assert invite.petname == Option<str>.Some("Ada")
+        assert invite.signed && invite.public_key.len() == 32
+    }
+}
+
+test "events come out oldest first, then run out" {
+    provide { Native } {
+        let engine = Engine.open(test_config("events"))?
+        defer engine.close()
+        while engine.poll_event() is .Some(_) {}
+        engine.emit_test_event()?
+        let .Some(event) = engine.poll_event() else { fail Error.Internal("no event") }
+        assert event.kind() == "network_metrics"
+        assert event.text("missing") is .None
+        assert engine.poll_event() is .None
+    }
+}
+
+/// What the tests read out of a `message_received` event.
+@derive(std.Json)
+priv struct Received {
+    priv sender: str
+    priv content: str
+}
+
+/// Moves every frame `from` has queued into `to`, as a program's transport would.
+priv fn carry(from: Engine, from_address: str, to: Engine) -> u64 needs { Native } fails { Error } {
+    let moved: u64 = 0
+    while from.wifi_direct_get_next_message()? is .Some(frame) {
+        to.wifi_direct_message_received(from_address, frame.data.bytes)?
+        moved += 1
+    }
+    moved
+}
+
+/// Runs both engines until `to` has received a message, or gives up.
+priv fn deliver(from: Engine, from_address: str, to: Engine, to_address: str, text: str) -> Option<Received> needs { Native, std.sys.Clock } fails { Error, std.json.Bad } {
+    let _ = from.send_message(to_address, text, .Medium)?
+    for _round in 0u64..600 {
+        let moved = carry(from, from_address, to)? + carry(to, to_address, from)?
+        from.process()?
+        to.process()?
+        while from.poll_event() is .Some(_) {}
+        while to.poll_event() is .Some(event) {
+            if event.kind() == "message_received" { return .Some(event.decode<Received>()?) }
+        }
+        if moved == 0 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    .None
+}
+
+test "two engines form a session and exchange encrypted messages" {
+    provide { Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("offline-protocol")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let alice = open_started(dir.path(), "alice")?
+        defer alice.close()
+        let bob = open_started(dir.path(), "bob")?
+        defer bob.close()
+        let a = alice.local_address()? ?? ""
+        let b = bob.local_address()? ?? ""
+        assert a != b
+        alice.wifi_direct_status_changed(true)?
+        bob.wifi_direct_status_changed(true)?
+        alice.wifi_direct_peer_connected(b)?
+        bob.wifi_direct_peer_connected(a)?
+
+        let .Some(first) = deliver(alice, a, bob, b, "hello from alice 🩸")? else { fail Error.Internal("bob got nothing") }
+        assert first.content == "hello from alice 🩸" && first.sender == a
+        let .Some(second) = deliver(bob, b, alice, a, "hello from bob")? else { fail Error.Internal("alice got nothing") }
+        assert second.content == "hello from bob" && second.sender == b
+        assert alice.mls_has_session(b)? && bob.mls_has_session(a)?
+    }
+}

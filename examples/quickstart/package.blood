@@ -1,0 +1,7 @@
+/// Two engines in one program, exchanging an encrypted message.
+Package {
+    name: "quickstart"
+    entry: "quickstart.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [Dep { name: "offline_protocol", allow_ffi: true }]
+}

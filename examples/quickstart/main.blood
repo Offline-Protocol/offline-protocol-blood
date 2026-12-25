@@ -1,0 +1,100 @@
+/// Two devices in one program, with the program in between as their network.
+///
+///     blood run quickstart.main
+///
+/// A real program has one engine, and carries its frames over a socket or a radio instead.
+namespace quickstart
+
+@derive(std.Json)
+priv struct Received {
+    priv sender: str
+    priv content: str
+}
+
+priv fn open_device(dir: str, name: str) -> offline_protocol.Engine needs { offline_protocol.Native } fails { offline_protocol.Error } {
+    let engine = offline_protocol.Engine.open(offline_protocol.ProtocolConfig {
+        app_label: "com.example.quickstart",
+        profile: name.clone(),
+        ble_enabled: false,
+        wifi_direct_enabled: true,
+        internet_enabled: false,
+        reticulum_enabled: false,
+        nostr_enabled: false,
+        prefer_online: false,
+        initial_ttl: 8,
+        encryption_enabled: true,
+        auto_key_exchange: true,
+        store_pending: true,
+        max_pending_per_peer: 64,
+        max_pending_global: 4096,
+        pending_ttl_ms: 86_400_000,
+        overflow_policy: .DropOldest,
+    })?
+    errdefer engine.close()
+    // The key protects the stored secrets. A real program makes a random one and keeps it in the
+    // system's keystore, never in the source.
+    let store_key: Vec<u8> = Vec.filled(32, 1)
+    engine.initialize_mls_with_file_stores(
+        std.path.join(dir, "$name-mls"),
+        std.path.join(dir, "$name-state"),
+        store_key,
+    )?
+    engine.start()?
+    engine.wifi_direct_status_changed(true)?
+    engine
+}
+
+/// Hands every frame `from` wants to send to `to`.
+priv fn carry(from: offline_protocol.Engine, from_address: str, to: offline_protocol.Engine) needs { offline_protocol.Native } fails { offline_protocol.Error } {
+    while from.wifi_direct_get_next_message()? is .Some(frame) {
+        to.wifi_direct_message_received(from_address, frame.data.bytes)?
+    }
+}
+
+priv fn run(dir: str) needs { offline_protocol.Native, std.sys.Stdio, std.sys.Clock } fails { offline_protocol.Error, std.sys.IoError, std.json.Bad } {
+    let alice = open_device(dir, "alice")?
+    defer alice.close()
+    let bob = open_device(dir, "bob")?
+    defer bob.close()
+    let a = alice.local_address()? ?? ""
+    let b = bob.local_address()? ?? ""
+    std.sys.Stdio.write_out("alice is $a\nbob is $b\n")?
+
+    // Say who is on the other end of the link. The engines agree on keys by themselves.
+    alice.wifi_direct_peer_connected(b)?
+    bob.wifi_direct_peer_connected(a)?
+    let _ = alice.send_message(b, "hello, bob", .Medium)?
+
+    for _round in 0u64..500 {
+        carry(alice, a, bob)?
+        carry(bob, b, alice)?
+        alice.process()?
+        bob.process()?
+        while bob.poll_event() is .Some(event) {
+            if event.kind() == "message_received" {
+                let message: Received = event.decode()?
+                std.sys.Stdio.write_out("bob got \"${message.content}\" from ${message.sender}\n")?
+                alice.stop()?
+                bob.stop()?
+                return
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail offline_protocol.Error.Internal("no message arrived")
+}
+
+pub fn main() -> u8 {
+    provide { offline_protocol.Native, std.sys.Host } {
+        try {
+            let dir = std.r#test.TempDir.with_prefix("quickstart")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            run(dir.path())?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+            std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("event: expected $expected at byte $at"); 1 },
+            e => { std.sys.Stdio.eprintln(e.format()); 1 },
+        }
+    }
+}

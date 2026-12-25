@@ -1,0 +1,48 @@
+/// What the tests share. The configuration is an example program's, not a recommendation.
+namespace offline_protocol
+
+/// An engine on the stream transport only, so that nothing leaves the process.
+priv fn test_config(profile: str) -> ProtocolConfig {
+    ProtocolConfig {
+        app_label: "com.example.blood",
+        profile: profile.clone(),
+        ble_enabled: false,
+        wifi_direct_enabled: true,
+        internet_enabled: false,
+        reticulum_enabled: false,
+        nostr_enabled: false,
+        prefer_online: false,
+        initial_ttl: 8,
+        encryption_enabled: true,
+        auto_key_exchange: true,
+        store_pending: true,
+        require_encryption: .Some(true),
+        max_pending_per_peer: 64,
+        max_pending_global: 4096,
+        pending_ttl_ms: 60_000,
+        overflow_policy: .DropOldest,
+    }
+}
+
+/// An engine with its own file stores under `dir`, started.
+priv fn open_started(dir: str, profile: str) -> Engine needs { Native } fails { Error } {
+    let key: Vec<u8> = Vec.filled(32, 7)
+    let engine = Engine.open(test_config(profile))?
+    errdefer engine.close()
+    engine.initialize_mls_with_file_stores(
+        std.path.join(dir, "$profile-mls"),
+        std.path.join(dir, "$profile-state"),
+        key,
+    )?
+    engine.start()?
+    engine
+}
+
+/// The engine answered, or refused for a reason of its own that these bindings know.
+priv fn expect_answer<T>(method: str, result: Result<T, Error>) needs { std.r#test.Asserts } {
+    if result is .Err(e) {
+        let line = "$method: ${e.format()}"
+        let known = match e { .Refused { kind, .. } => kind != ErrorKind.Unknown, _ => false }
+        std.r#test.assert_eq(line, known, true)
+    }
+}

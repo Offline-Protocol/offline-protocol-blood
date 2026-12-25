@@ -1,0 +1,79 @@
+/// How values cross to the engine: parameters are a JSON object, bytes are base64.
+namespace offline_protocol
+
+/// Bytes inside a record. JSON carries them as standard base64.
+@derive(Eq)
+pub struct Blob { pub bytes: Vec<u8> }
+
+pub fn Blob.from_bytes(move bytes: Vec<u8>) -> Blob { Blob { bytes: move bytes } }
+pub fn Blob.len(b: Blob) -> u64 { b.bytes.len() }
+pub fn Blob.into_vec(move b: Blob) -> Vec<u8> { b.bytes }
+
+impl std.Json for Blob {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, std.enc.base64_str(x.bytes, .Standard))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "base64", found: .Str }
+        }
+        Blob { bytes: move decoded }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "base64", found: .Missing }
+    }
+}
+
+/// A parameters object under construction.
+priv struct Params { priv out: std.bytes.Bytes }
+
+priv fn new_params() -> Params {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    Params { out: move out }
+}
+
+priv fn put_key(mut p: Params, key: str) {
+    if p.out.len() > 1 { p.out.push_byte(',') }
+    std.json.push_str(mut p.out, key)
+    p.out.push_byte(':')
+}
+
+priv fn put<T: std.Json>(mut p: Params, key: str, value: T) {
+    put_key(mut p, key)
+    p.out.push_str(std.json.encode(value))
+}
+
+priv fn put_text(mut p: Params, key: str, value: str) {
+    put_key(mut p, key)
+    std.json.push_str(mut p.out, value)
+}
+
+/// Base64 has nothing to escape, so it goes in as it is.
+priv fn put_bytes(mut p: Params, key: str, value: [u8]) {
+    put_key(mut p, key)
+    p.out.push_byte('"')
+    p.out.push_str(std.enc.base64_str(value, .Standard))
+    p.out.push_byte('"')
+}
+
+priv fn put_optional_bytes(mut p: Params, key: str, value: Option<[u8]>) {
+    if value is .Some(bytes) { put_bytes(mut p, key, bytes) }
+}
+
+priv fn finish_params(move p: Params) -> str {
+    p.out.push_byte('}')
+    p.out.to_str() ?? "{}"
+}
+
+/// Reads a result. The wrong shape means the library and these bindings differ.
+priv fn decode_result<T: std.Json>(method: str, text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch {
+        bad => fail Error.UnexpectedResult("$method: ${bad.format()}")
+    }
+}

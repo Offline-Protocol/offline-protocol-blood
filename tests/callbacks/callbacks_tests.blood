@@ -1,0 +1,106 @@
+namespace callbacks
+
+priv fn config(profile: str) -> offline_protocol.ProtocolConfig {
+    offline_protocol.ProtocolConfig {
+        app_label: "com.example.blood",
+        profile: profile.clone(),
+        ble_enabled: false,
+        wifi_direct_enabled: true,
+        internet_enabled: false,
+        reticulum_enabled: false,
+        nostr_enabled: false,
+        prefer_online: false,
+        initial_ttl: 8,
+        encryption_enabled: true,
+        auto_key_exchange: true,
+        store_pending: true,
+        max_pending_per_peer: 64,
+        max_pending_global: 4096,
+        pending_ttl_ms: 60_000,
+        overflow_policy: .DropOldest,
+    }
+}
+
+test "storage written in Blood passes the SDK's conformance suite" {
+    provide { offline_protocol.Native, Ops, std.Unsafe } {
+        let ctx = new_state()
+        let report = offline_protocol.run_storage_conformance(storage(ctx))?
+        assert report.failures == []
+        assert report.passed.len() > 0
+        let state = read_state(ctx)
+        assert state.drops == 1 && state.handed_out == 0
+        free_state(ctx)
+    }
+}
+
+test "an engine keeps its identity in storage of your own" {
+    provide { offline_protocol.Native, Ops, std.Unsafe } {
+        let secure = new_state()
+        let state = new_state()
+        let address = {
+            let engine = offline_protocol.Engine.open(config("custom"))?
+            defer engine.close()
+            engine.initialize_mls(storage(secure), storage(state))?
+            engine.start()?
+            let address = engine.local_address()? ?? ""
+            engine.stop()?
+            address
+        }
+        assert address.starts_with("off1")
+        assert read_state(secure).entries > 0
+        assert read_state(secure).drops == 1 && read_state(state).drops == 1
+
+        let again = offline_protocol.Engine.open(config("custom"))?
+        errdefer again.close()
+        again.initialize_mls(storage(secure), storage(state))?
+        assert (again.local_address()? ?? "") == address
+        again.close()
+        assert read_state(secure).drops == 2 && read_state(secure).handed_out == 0
+        free_state(secure)
+        free_state(state)
+    }
+}
+
+test "the event callback runs, is replaced, and lets go of ctx once" {
+    provide { offline_protocol.Native, Ops, std.Unsafe } {
+        let ctx = new_state()
+        let engine = offline_protocol.Engine.open(config("events"))?
+        errdefer engine.close()
+        engine.set_event_callback(.Some(Ops.event_fn()), .Some(Ops.drop_fn()), .Some(ctx))?
+        engine.emit_test_event()?
+        let seen = read_state(ctx)
+        assert seen.events > 0 && seen.drops == 0
+        engine.set_event_callback(.None)?
+        assert read_state(ctx).drops == 1
+        engine.emit_test_event()?
+        assert read_state(ctx).events == seen.events
+        engine.close()
+        assert read_state(ctx).drops == 1
+        free_state(ctx)
+    }
+}
+
+test "a transport says when it has something to send" {
+    provide { offline_protocol.Native, Ops, std.Unsafe } {
+        let ctx = new_state()
+        let secure = new_state()
+        let state = new_state()
+        let engine = offline_protocol.Engine.open(config("notify"))?
+        errdefer engine.close()
+        engine.set_transport_callback(.WifiDirect, .Some(Ops.notify_fn()), .Some(Ops.drop_fn()), .Some(ctx))?
+        engine.initialize_mls(storage(secure), storage(state))?
+        engine.start()?
+        engine.wifi_direct_status_changed(true)?
+        let peer = offline_protocol.derive_address(engine.get_identity_public_key()?)?
+        engine.wifi_direct_peer_connected(peer)?
+        let other: Vec<u8> = Vec.filled(32, 0)
+        engine.wifi_direct_peer_connected(offline_protocol.derive_address(other)?)?
+        engine.process()?
+        assert read_state(ctx).notifies > 0
+        engine.close()
+        assert read_state(ctx).drops == 1
+        free_state(ctx)
+        free_state(secure)
+        free_state(state)
+    }
+}

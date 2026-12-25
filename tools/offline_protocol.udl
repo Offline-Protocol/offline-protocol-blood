@@ -1,0 +1,3113 @@
+namespace offline_protocol {
+    // Derive the canonical self-certifying address of an Ed25519 identity key:
+    // "off1..." (44 chars), the bech32m encoding of
+    // 0x01 || SHA-256(publicKey)[0:20]. The same key always yields the same
+    // address, and an address always yields exactly one string form.
+    //
+    // This is instance-less on purpose: it needs no protocol state, so bridges
+    // and apps can verify an invite or QR code before create(). It is the only
+    // address derivation in the SDK — never reimplement it natively, or the
+    // platforms will disagree.
+    //
+    // Throws if publicKey is not exactly 32 bytes.
+    [Throws=ProtocolError]
+    string derive_address(sequence<u8> public_key);
+
+    // Decode and verify an invite blob (the base64url payload produced by
+    // create_invite, typically carried as <app-scheme>://connect?c=<blob>).
+    //
+    // Instance-less for the same reason derive_address is: a scanner must be
+    // able to verify a QR code BEFORE create(). Verification is mandatory and
+    // total -- the address must be the one its public key derives to, and any
+    // signature present must verify under that key -- so a returned InviteInfo
+    // is always self-certified.
+    //
+    // What it does NOT prove: that the invite came from who you think. An
+    // attacker's own correctly-signed invite is indistinguishable from a
+    // stranger's. Only the out-of-band context (this QR was on THIS person's
+    // screen) carries that, which is why the invite path is the trust anchor
+    // for username discovery rather than the other way around.
+    //
+    // Throws if the blob is malformed, the address is not the key's, or a
+    // signature does not verify. Every case means refuse, not warn.
+    [Throws=ProtocolError]
+    InviteInfo parse_invite(string blob);
+
+    // Verify a peer's identity assertion, the fixed layout
+    // publicKey(32) || signature(64) || signedData that a Bluetooth LE
+    // peripheral serves from its Identity characteristic and a peer-stream
+    // transport sends as its first frame. Returns the "off1..." address the
+    // key derives to, after the signature has verified under that key.
+    //
+    // Instance-less for the same reason derive_address is: it needs no
+    // protocol state, and it is the ONE verifier of this layout. A bridge
+    // splits nothing itself; it hands the bytes it read here and announces
+    // the returned address, never the string the peer claimed elsewhere.
+    // Comparing the two, where a claim exists (the Device id characteristic),
+    // is the caller's step and the comparison is exact.
+    //
+    // Throws for anything under 96 bytes, a key that is not on the curve, or
+    // a signature that does not verify. Every case means the peer is not
+    // surfaced at all, never surfaced with a caveat.
+    [Throws=ProtocolError]
+    string verify_identity_assertion(sequence<u8> assertion);
+
+    // Run the storage adapter conformance suite against a provider and return
+    // the report as JSON: {"passed":[...],"failures":[{"check","detail"}]}.
+    //
+    // Instance-less on purpose: an application verifies its backend before
+    // wiring it into a running protocol, and a test harness runs it with no
+    // protocol at all. Green is the definition of "this backend is supported"
+    // — swappability that cannot be verified is a promise, not a property.
+    //
+    // The suite writes only under its own probe key types and deletes
+    // everything it wrote. Key-type isolation is checked first, with point
+    // writes and deletes, and a failure ends the run before anything is
+    // listed and deleted, so a backend that merges key types keeps its real
+    // records. Probe a new backend on a scratch instance until it is green.
+    string run_storage_conformance(ProtocolStateStorageProvider storage);
+};
+
+// A decoded and verified invite.
+dictionary InviteInfo {
+    // The address this invite reaches, canonical "off1...".
+    string address;
+    // The Ed25519 identity key the address derives from.
+    sequence<u8> public_key;
+    // Suggested display name, if the invite carried one. Suggested, never
+    // authoritative: a petname is a locally assigned name and an app is right
+    // to let the user edit it.
+    string? petname;
+    // Whether a valid signature accompanied the invite. False does NOT mean
+    // untrustworthy -- an unsigned invite is the ordinary shape for a QR shown
+    // phone to phone, where the physical channel is the authentication. It
+    // means only that the petname is unbound to the key.
+    boolean signed;
+};
+
+// ========================================================================
+// MLS (Message Layer Security) TYPES
+// ========================================================================
+
+// Error type for MLS storage operations
+[Error]
+enum MlsStorageError {
+    "StoreFailed",
+    "LoadFailed",
+    "DeleteFailed",
+    "KeyNotFound",
+    "CorruptedData",
+};
+
+// MLS Storage callback interface - apps implement this for platform-native secure storage
+//
+// Throw CorruptedData only for a record no later launch can read (damaged or
+// not authenticating). A locked or unavailable keystore, or any I/O failure,
+// is LoadFailed. The engine answers CorruptedData on the protocol-state record
+// key by minting a new key, which strands every record sealed under the old
+// one, so a transient fault reported as CorruptedData destroys recoverable
+// state.
+callback interface MlsStorageProvider {
+    // Store data with the given key type and ID
+    [Throws=MlsStorageError]
+    void store(string key_type, string key_id, bytes data);
+    
+    // Load data for the given key type and ID (returns null if not found)
+    [Throws=MlsStorageError]
+    bytes? load(string key_type, string key_id);
+    
+    // Delete data for the given key type and ID
+    [Throws=MlsStorageError]
+    void delete(string key_type, string key_id);
+    
+    // List all key IDs for a given key type
+    [Throws=MlsStorageError]
+    sequence<string> list_keys(string key_type);
+};
+
+// Install-scoped storage for non-cryptographic protocol/message state.
+// Implementations must be removed with the app container.
+//
+// Values arrive already sealed for the sensitive categories and must be stored
+// and returned verbatim — never inspected, re-encoded, or truncated.
+//
+// `load` must bound its read: check the entry's stored size first and never
+// materialize (or copy across this boundary) more than 8 MiB. Core refuses to
+// write anything near that, so a larger entry is corrupt or tampered. Core can
+// only check a length it has already been handed, so an unbounded provider read
+// defeats the size policy entirely.
+//
+// Drop such an entry and throw CorruptedData — not a null. Destruction and
+// absence are different answers: a record the provider destroyed is settled
+// with a terminal message_failed, because the application is holding the
+// message id sendMessage returned for it, while absence is simply nothing to
+// restore. Reserve CorruptedData for permanent losses; a transient read failure
+// is LoadFailed, which leaves the record in place for a later launch.
+//
+// Values are `bytes`, never `sequence<u8>`, in both storage interfaces.
+// `sequence<u8>` generates List<UByte> on Kotlin, which boxes every element
+// with no valueOf cache: on the order of two million short-lived objects per
+// call for a 2 MiB record, on the way in and again on the way out. On Python it
+// costs over a microsecond a byte, and key material crosses on every message.
+callback interface ProtocolStateStorageProvider {
+    [Throws=MlsStorageError]
+    void store(string key_type, string key_id, bytes data);
+
+    [Throws=MlsStorageError]
+    bytes? load(string key_type, string key_id);
+
+    [Throws=MlsStorageError]
+    void delete(string key_type, string key_id);
+
+    [Throws=MlsStorageError]
+    sequence<string> list_keys(string key_type);
+};
+
+// Key package bundle for distribution
+dictionary MlsKeyPackageBundle {
+    string package_id;
+    string user_id;
+    sequence<u8> key_package_data;
+    u64 created_at_ms;
+    u64 expires_at_ms;
+    boolean synced;
+};
+
+// Welcome message for inviting users to a group
+dictionary MlsWelcomeMessage {
+    string group_id;
+    sequence<u8> welcome_data;
+    string inviter_id;
+    string? group_name;
+    u64 timestamp_ms;
+};
+
+// Encrypted message for transport
+dictionary MlsEncryptedMessage {
+    string group_id;
+    string message_type;
+    u64 epoch;
+    sequence<u8> ciphertext;
+    string sender_id;
+    u64 timestamp_ms;
+};
+
+// Result of adding a member to an MLS group
+dictionary MlsAddMemberResult {
+    MlsWelcomeMessage welcome;
+    MlsEncryptedMessage commit;
+};
+
+// Group information
+dictionary MlsGroupInfo {
+    string group_id;
+    string? name;
+    sequence<string> members;
+    u64 epoch;
+    boolean is_session;
+    u64 created_at_ms;
+    u64 last_activity_ms;
+};
+
+// Whether a rich group send right now would seal its extras, and which
+// members are in the way (advisory pre-check; the send path re-evaluates)
+dictionary GroupRichReadiness {
+    boolean ready;
+    sequence<string> unknown_members;
+};
+
+// Relay-side registration state of a group (group_relay_sync_state).
+// Transitions surface as the group_relay_sync_changed event.
+enum RelaySyncState {
+    "Synced",
+    "Pending",
+    "Unsynced",
+};
+
+// Establishment state for a peer (for SessionNotReady and get_establishment_state)
+enum EstablishmentState {
+    "NoKeyPackage",
+    "HaveKeyPackage",
+    "SessionPending",
+    "SessionConfirmed",
+};
+
+// Error types.
+// New variants are appended only: generated bindings decode this enum by
+// positional discriminant, so inserting or removing a variant breaks every
+// committed Swift/Kotlin/Python binding.
+[Error]
+enum ProtocolError {
+    "NotStarted",
+    "AlreadyStarted",
+    "InvalidConfiguration",
+    "SendFailed",
+    "NoKeyPackage",
+    "SessionNotReady",
+    "EncryptFailed",
+    "InvalidState",
+    "MlsNotInitialized",
+    "MlsError",
+    "UserBlocked",
+    "MediaTransferLimit",
+    "LockPoisoned",
+    "Other",
+    "TransportError",
+    "SerializationError",
+    "ServiceError",
+    "GroupNotFound",
+    "PermissionDenied",
+    "InvalidArgument",
+    "DataDisabled",
+    "DataStorageUnavailable",
+    "DocTooLarge",
+    "DataCorrupted",
+    // Appended for the telemetry pipe: a field of `TelemetryConfig` was
+    // refused; the message names it.
+    "TelemetryConfigInvalid",
+};
+
+// Message priority levels
+enum MessagePriority {
+    "Low",
+    "Medium",
+    "High",
+    "Critical",
+};
+
+// Presence status
+enum PresenceStatus {
+    "Online",
+    "Away",
+    "Offline",
+};
+
+// Transport types
+enum TransportType {
+    "Internet",
+    "Ble",
+    "WiFiDirect",
+    "Reticulum",
+    "Nostr",
+};
+
+// Protocol state
+enum ProtocolState {
+    "Stopped",
+    "Running",
+    "Paused",
+};
+
+// Relay priority. Mirrors the engine's own vocabulary one-for-one; the
+// pre-0.22 "Low"/"Medium"/"High" spelling of the same three values is still
+// accepted by the platform bridges on input.
+enum RelayPriority {
+    "Never",
+    "Auto",
+    "Always",
+};
+
+// BLE peer device information
+dictionary PeerDevice {
+    string peer_id;
+    i16 rssi;
+    u64 last_seen_ms;
+};
+
+// Per-transport metrics. The first six fields are the legacy shape preserved
+// for source-compatibility with existing iOS/Android/RN consumers of
+// `getTransportMetrics`; the remaining fields (all optional) mirror the
+// richer Rust `TransportMetrics` struct and populate whenever a transport
+// reports them. Returned by `get_transport_metrics`; the bindings have no
+// push path for it.
+dictionary TransportMetrics {
+    u32 packets_sent;
+    u32 packets_received;
+    u32 bytes_sent;
+    u32 bytes_received;
+    f32 error_rate;
+    u32 avg_latency_ms;
+    // Extended fields — all optional so existing constructors still compile.
+    i16? rssi;
+    u64? bandwidth_bps;
+    f32? congestion;
+    u32? queue_depth;
+    u8? battery_level;
+    boolean? is_charging;
+    u8? relay_connection_count;
+    boolean? is_active_relay;
+    f32? delivery_ratio;
+    f32? drop_rate;
+    f32? average_hop_count;
+    f32? energy_cost;
+};
+
+// Content type for messages
+enum ContentType {
+    "Text",
+    "Image",
+    "Video",
+    "Audio",
+    "VoiceNote",
+    "VideoNote",
+    "File",
+    "FileChunk",
+    "Poll",
+};
+
+// Media metadata for attachments.
+// The defaulted fields keep hand-written constructors source-compatible:
+// uniffi renders them as defaulted constructor parameters.
+dictionary MediaMetadata {
+    string mime_type;
+    string file_name;
+    u64 file_size;
+    u64? duration_ms;
+    u32? width;
+    u32? height;
+    string? thumbnail_base64;
+    string? media_id = null;
+    string? download_url = null;
+    string? thumbnail_url = null;
+    string? encryption_key = null;
+    string? iv = null;
+    string? ciphertext_hash = null;
+    string? sticker_provider = null;
+    string? sticker_remote_id = null;
+    string? sticker_kind = null;
+};
+
+// Quoted-reply context: an unverified display-level hint copied by the
+// sending client (see core ReplyContext). Consumed by the rich send surface.
+dictionary ReplyContext {
+    string sender;
+    string text;
+    i64? timestamp = null;
+    string? reply_media_label = null;
+    string? reply_content_type = null;
+};
+
+// Forwarding attribution: an unverified display-level hint (see core
+// ForwardInfo). Consumed by the rich send surface.
+dictionary ForwardInfo {
+    string original_sender;
+    string original_message_id;
+    i64 original_timestamp;
+    u32 forward_count;
+};
+
+// Options for send_message_rich. The rich fields (reply_context,
+// media_metadata, forward_info) only ever travel inside the MLS-sealed
+// __RICH_V1__ body, and only toward recipients whose key package advertised
+// rich_versions support; toward anyone else they are silently dropped —
+// never sent cleartext. All fields defaulted so callers can pass only what
+// they need. content_type must not be FileChunk (internal transport type),
+// and rich extras over 32 KiB serialized are rejected — both InvalidArgument.
+// app_label stamps this message with another application's label instead of
+// the configured one (one instance serving several applications); it is
+// cleartext and unsigned on the wire, and an invalid label is
+// InvalidArgument. It was named app_id before 0.35; the field kept its
+// position, so a positional constructor (Java, C#) is unaffected.
+// ephemeral sends once over a live direct link and never retries (ADR 0032):
+// for state the next send replaces, such as a position. No outbox entry,
+// acknowledgement or relay mailbox. With no live link to the recipient the
+// call fails with SendFailed and nothing was queued; send it normally if it
+// must arrive. Plain content only: any rich field is InvalidArgument. A
+// forced transport is ignored, since only the direct link carries it.
+// Appended last so positional constructors keep their order.
+dictionary SendMessageOptions {
+    MessagePriority? priority = null;
+    string? reply_to_msg = null;
+    ContentType? content_type = null;
+    ReplyContext? reply_context = null;
+    MediaMetadata? media_metadata = null;
+    ForwardInfo? forward_info = null;
+    string? app_label = null;
+    boolean ephemeral = false;
+    // When the message stops being worth delivering: milliseconds since the
+    // Unix epoch, by this device's clock. Once it passes, this device never
+    // sends the message again: it leaves the outbox, the retry queue and
+    // the queue waiting for a session, in memory and in storage, and
+    // message_failed reports it with reason "Message expired". The time
+    // also travels on the frame (reserved metadata key __expires), and a
+    // recipient on a build that knows it drops a frame that arrives late,
+    // without showing or acknowledging it, by its own clock.
+    //
+    // The stamp is cleartext and unsigned: every carrier can read when the
+    // message expires, a recipient on an older build shows the message
+    // whenever it arrives, and a copy a relay already holds is not
+    // recalled. InvalidArgument for a time that is not in the future, and
+    // together with ephemeral.
+    i64? expires_at_ms = null;
+};
+
+// Options for send_group_message_with. priority and reply_to_msg mean what
+// they mean on send_group_message. ephemeral sends once to every member
+// holding a live direct link, never acknowledged or retried (ADR 0032).
+// Members without a link miss it; with no member linked the call fails with
+// SendFailed and nothing was sent. While a member keeps missing them, one
+// send in a while (and the first in a process) goes out reliable instead, so
+// that member can still read the group; it returns one id per member like a
+// reliable send. An ephemeral send with reply_to_msg is InvalidArgument.
+dictionary GroupSendOptions {
+    MessagePriority? priority = null;
+    string? reply_to_msg = null;
+    boolean ephemeral = false;
+};
+
+// Options for send_media_rich. The rich fields (caption, reply_to_msg,
+// reply_context, forward_info) only ever travel inside the MLS-sealed
+// chunk-0 plaintext, and only toward recipients whose key package advertised
+// rich_versions support; toward anyone else — including every plaintext
+// (encryption opt-out) transfer — they are silently dropped, never sent
+// cleartext. All fields defaulted so callers can pass only what they need.
+// An unparsable reply_to_msg, rich extras over 32 KiB serialized, or a
+// file_id that is empty, over 4096 bytes, or already carried by an active
+// outbound transfer are rejected — all InvalidArgument. app_label stamps
+// every chunk, with the meaning and limits of SendMessageOptions.app_label
+// (app_id before 0.35).
+dictionary MediaSendOptions {
+    MediaMetadata? media_metadata = null;
+    string? caption = null;
+    string? reply_to_msg = null;
+    ReplyContext? reply_context = null;
+    ForwardInfo? forward_info = null;
+    string? file_id = null;
+    string? app_label = null;
+};
+
+// File transfer progress information
+dictionary FileProgress {
+    string file_id;
+    u32 chunks_sent;
+    u32 total_chunks;
+    u8 percentage;
+};
+
+// Message delivery statistics
+dictionary MessageStats {
+    string message_id;
+    u64 sent_at_ms;
+    u64? delivered_at_ms;
+    u8 hop_count;
+    string status;
+};
+
+// One device in the personal space (ADR 0043)
+dictionary LinkedDevice {
+    string address;
+    // What the device calls itself, when it has said
+    string? name;
+    // When it last started with the space, wall-clock ms by its own clock
+    i64? last_active_ms;
+    // Whether this is the device answering
+    boolean this_device;
+};
+
+// Network topology node
+dictionary NetworkNode {
+    string node_id;
+    string role;
+    // Always null today: link quality is tracked per NetworkLink, not per
+    // node. Kept because it is part of the published shape.
+    i16? rssi;
+    // Battery level of this node (0-100), when known.
+    u8? battery_level;
+    u32 connection_count;
+    u64 last_seen_ms;
+};
+
+// Network topology link
+dictionary NetworkLink {
+    string source_id;
+    string target_id;
+    string transport;
+    f32 quality;
+};
+
+// Network topology
+dictionary NetworkTopology {
+    sequence<NetworkNode> nodes;
+    sequence<NetworkLink> links;
+    sequence<MessageStats> message_stats;
+};
+
+// DORS (Dynamic Offline Relay Switch) configuration
+dictionary DorsConfig {
+    boolean prefer_online;
+    f32 switch_hysteresis;
+    u64 switch_cooldown_secs;
+    u32 ble_to_wifi_retry_threshold;
+    f32 min_success_rate_before_escalation;
+    u64 min_ble_samples_before_success_rate_escalation;
+    i16 rssi_switch_threshold;
+    u64 congestion_queue_threshold;
+    u64 stability_window_secs;
+    u64 poor_signal_duration_secs;
+    u8 ttl_escalation_threshold;
+    u64 congestion_duration_secs;
+    u64 ttl_escalation_hold_secs;
+    u64 history_window_size;
+    f32 queue_recovery_ratio;
+    // Battery level at or below which DORS treats the device as low on power.
+    u8 low_battery_threshold;
+    // Battery level below which DORS stops treating BLE as a viable relay
+    // carrier and escalates (charging devices are exempt).
+    u8 relay_min_battery_level;
+    // Connection count DORS scores relay capacity against.
+    u8 relay_optimal_connection_count;
+};
+
+// Mesh forwarding tunables: the shape of carrying other people's traffic once
+// `relay.allow_relay` has already answered *whether* to carry it.
+//
+// Every field is optional and every one defaults to null, which means "leave
+// the core default alone". That is deliberate and load-bearing: a caller sets
+// the two knobs it cares about and the other fifteen keep their Rust values,
+// so no binding ever has to restate a default it might get wrong. The core is
+// the only place the numbers live.
+//
+// The suppression-cache sizing (`seen`) is not here. It is internal memory
+// sizing rather than a policy dial, and nothing outside the core has a reason
+// to move it.
+dictionary MeshRelayConfig {
+    // Hop budget a forwarded frame is clamped to.
+    u8? max_ttl = null;
+    // Hop budget applied once the neighborhood is dense.
+    u8? dense_max_ttl = null;
+    // Neighbor count at which the dense budget applies.
+    u64? dense_degree = null;
+    // Neighbors a frame is forwarded to. Must be at least 1: zero is not a
+    // cheaper forward, it is a silent drop, and declining to carry other
+    // people's traffic is `relay.allow_relay`'s visible job.
+    u64? fanout = null;
+    // Shortest pre-transmit delay.
+    u64? jitter_min_ms = null;
+    // Longest pre-transmit delay at low density.
+    u64? jitter_max_ms = null;
+    // Sustained forwarding rate, frames per second.
+    f32? rate_per_sec = null;
+    // Burst allowance above the sustained rate.
+    f32? burst = null;
+    // Sustained per-neighbor acceptance rate.
+    f32? peer_rate_per_sec = null;
+    // Per-neighbor burst allowance.
+    f32? peer_burst = null;
+    // Maximum forwards awaiting transmission.
+    u64? queue_capacity = null;
+    // Smallest share of the full forwarding effort capability bias scales a
+    // device down to. 1.0 disables bias: every device forwards as eagerly as
+    // every other, whatever its battery. Must be in (0.0, 1.0].
+    f32? bias_min_scale = null;
+    // Longest extra pre-transmit delay bias adds to a weaker device. This plus
+    // jitter_max_ms must stay under the 5s overdue cut-off, past which a
+    // forward is abandoned rather than merely late.
+    u64? bias_max_handicap_ms = null;
+    // How long a stretch of forwarding activity is measured over.
+    u64? activity_window_ms = null;
+    // Frames carried within one window at or above which this device reads as
+    // an active relay.
+    u64? activity_min_forwards = null;
+    // Consecutive quiet windows before an active relay reads as inactive.
+    u32? activity_idle_windows = null;
+};
+
+// The mesh forwarding tunables actually in force, every field populated.
+//
+// The read-side twin of MeshRelayConfig. Input is all-optional so a caller
+// never restates a default; output is all-required for the same reason, from
+// the other direction — an absent field here would make every caller invent a
+// fallback, and those fallbacks are what drift.
+dictionary MeshRelayTunables {
+    u8 max_ttl;
+    u8 dense_max_ttl;
+    u64 dense_degree;
+    u64 fanout;
+    u64 jitter_min_ms;
+    u64 jitter_max_ms;
+    f32 rate_per_sec;
+    f32 burst;
+    f32 peer_rate_per_sec;
+    f32 peer_burst;
+    u64 queue_capacity;
+    f32 bias_min_scale;
+    u64 bias_max_handicap_ms;
+    u64 activity_window_ms;
+    u64 activity_min_forwards;
+    u32 activity_idle_windows;
+};
+
+// What this device has actually been carrying for other people.
+//
+// Every counter is cumulative for the lifetime of the protocol instance and
+// never resets, except `awaiting_transmission`, which is a gauge: it is the
+// queue depth right now and goes down as well as up. `forwarded` is the
+// contribution figure to show a user; the rest are diagnostics.
+dictionary MeshRelayStats {
+    // Messages moved on someone else's behalf, counted once each.
+    u64 forwarded;
+    // Times a frame was put on a link, counting each link separately and
+    // including this device handing over its own messages. This is what the
+    // per-second budget bounds.
+    u64 transmissions;
+    // Forwards admitted to the queue.
+    u64 queued;
+    // Forwards queued and not yet transmitted.
+    u64 awaiting_transmission;
+    // Copies of a frame already being handled, dropped on arrival.
+    u64 duplicates_suppressed;
+    // Pending forwards stood down because a neighbor was heard carrying the
+    // same frame first. Working as intended, not a loss.
+    u64 covered_by_a_neighbor;
+    // Frames refused because one neighbor was sending more than its share.
+    u64 peer_rate_limited;
+    // Frames refused because the pending queue was full, on arrival or on the
+    // way back to it. Unlike rate_deferred this is a real loss: the frame
+    // reached nobody, and only a copy behind it or the sender's own retry will
+    // carry it now.
+    u64 refused_queue_full;
+    // Forwards delayed by the per-second ceiling. Delayed, not dropped.
+    u64 rate_deferred;
+    // Queued forwards given up on after waiting too long past their due time.
+    // The other end of rate_deferred: deferral is free to look healthy while
+    // this climbs, so it is the pair that says whether back-pressure is
+    // costing anything.
+    u64 abandoned_overdue;
+    // Frames arriving with no hop budget left.
+    u64 hop_limit_reached;
+    // Frames whose TTL was clamped down to the mesh's own hop budget.
+    u64 reach_clamped;
+    // Suppression-cache entries evicted for capacity. Expected to stay at
+    // zero; anything else means this device is seeing more traffic than it can
+    // remember having handled.
+    u64 dropped_for_capacity;
+};
+
+// Custody: holding a neighbour's replication frames for hours instead of the
+// seconds a forwarder gives them (docs/spec/custody.md). Off by default, and
+// every dial is the custodian's: a device that never enables it behaves
+// exactly as before. Absent means "keep the core default", like
+// MeshRelayConfig, so a section naming one dial moves only that dial. The
+// core validates the bounds: the hold strictly shorter than
+// retry.outbox_max_lifetime_ms, positive session-tier caps, a byte cap that
+// admits one replication frame at its ceiling, and a stranger tier that is
+// both zero (the default: no deposits from peers without a session) or both
+// set. Applied at construction; there is no runtime update.
+dictionary CustodyConfig {
+    // Whether this device accepts deposits. The off switch.
+    boolean? enabled = null;
+    // How long an accepted frame is held, in milliseconds, judged in wall
+    // time against the value in force at each sweep: lowering it expires
+    // records already held.
+    u64? hold_ms = null;
+    // Held frames one depositor with an established session may have at once.
+    u64? max_entries_per_depositor = null;
+    // Bytes one depositor with an established session may have at once.
+    u64? max_bytes_per_depositor = null;
+    // Held frames across every depositor.
+    u64? max_entries = null;
+    // Bytes across every depositor.
+    u64? max_bytes = null;
+    // Held frames one proven peer without a session may have at once. Zero
+    // means such peers are refused, which is the default.
+    u64? stranger_max_entries = null;
+    // Bytes one proven peer without a session may have at once.
+    u64? stranger_max_bytes = null;
+    // What happens when a budget is full: evict the oldest held frame to
+    // admit the new one, or refuse the new one.
+    OverflowPolicy? overflow_policy = null;
+};
+
+// What this device has done as a custodian and as a depositor, and what it
+// is holding right now (docs/spec/custody.md).
+//
+// `held` and `held_bytes` are gauges. Everything else is cumulative since
+// start-up or the last erase_custody(). Aggregate and never per depositor,
+// because a per-depositor answer would be the quota oracle the chapter
+// refuses to be. Every refusal reason in the acceptance table has a counter,
+// so "custody is off" can be told from "nobody asked".
+dictionary CustodyStats {
+    // Frames in custody right now.
+    u64 held;
+    // Bytes in custody right now.
+    u64 held_bytes;
+    // Deposits accepted.
+    u64 accepted;
+    // Held frames handed to their recipient directly, and released.
+    u64 delivered;
+    // Held frames re-originated toward a neighbour that is not the recipient.
+    u64 re_originated;
+    // Held frames dropped at the end of their hold.
+    u64 expired;
+    // Deposits of an identifier already held: not stored, not answered.
+    u64 duplicates;
+    // Held frames evicted to admit a newer deposit under drop-oldest.
+    u64 evicted;
+    // Receipts put on the arrival link.
+    u64 receipts_sent;
+    // Receipts not sent: the depositor does not parse them, the link was
+    // gone, or this device cannot sign.
+    u64 receipts_dropped;
+    // Receipts this device received for an entry still in its outbox.
+    u64 receipts_received;
+    // Receipts this device received naming nothing in its outbox, or that it
+    // could not parse.
+    u64 receipts_ignored;
+    // Refused: custody is off.
+    u64 refused_disabled;
+    // Refused: no deposit request on the frame.
+    u64 refused_no_request;
+    // Refused: unknown class token.
+    u64 refused_unknown_class;
+    // Refused: not a sealed frame.
+    u64 refused_not_sealed;
+    // Refused: the arrival link was not identified.
+    u64 refused_unproven_peer;
+    // Refused: the sender is not the peer the frame arrived from.
+    u64 refused_not_depositor;
+    // Refused: a peer without a session while the stranger tier is closed.
+    u64 refused_stranger;
+    // Refused: the depositor's budget is full.
+    u64 refused_depositor_full;
+    // Refused: the global budget is full.
+    u64 refused_store_full;
+    // Refused: the battery is below the relay floor.
+    u64 refused_battery;
+};
+
+// ACK configuration
+dictionary AckConfig {
+    u64 default_timeout_ms;
+    u64 max_pending_acks;
+};
+
+// Retry configuration
+dictionary RetryConfig {
+    u32 max_retries;
+    u64 initial_delay_ms;
+    u64 max_delay_ms;
+    f32 backoff_multiplier;
+    u64 outbox_max_lifetime_ms;
+    u64 pending_message_max_lifetime_ms;
+    // Opt-in (default false): edge-driven delivery for durably-unreachable DMs.
+    // See RetryConfig::edge_driven_unreachable_dm.
+    boolean edge_driven_unreachable_dm = false;
+};
+
+// Deduplication configuration
+dictionary DedupConfig {
+    u64 max_tracked_messages;
+    u64 retention_time_secs;
+};
+
+// Deduplicator statistics for monitoring
+dictionary DedupStats {
+    u64 total_tracked;
+    u64 recent_tracked;
+    u8 capacity_used_percent;
+    string mode;
+};
+
+// Reliability configuration
+dictionary ReliabilityConfig {
+    AckConfig ack;
+    RetryConfig retry;
+    DedupConfig dedup;
+};
+
+// Relay configuration
+dictionary RelayConfig {
+    u8 min_battery_for_relay;
+    boolean allow_relay;
+    RelayPriority relay_priority;
+};
+
+// Transport configuration
+dictionary TransportConfig {
+    boolean ble_enabled;
+    boolean wifi_direct_enabled;
+    boolean internet_enabled;
+    boolean reticulum_enabled;
+    boolean nostr_enabled;
+    // See ProtocolConfig::nostr_sealing_enabled. Defaulted so existing callers
+    // keep compiling.
+    boolean nostr_sealing_enabled = true;
+    // See ProtocolConfig::nostr_cold_contact_enabled.
+    boolean nostr_cold_contact_enabled = true;
+    // See ProtocolConfig::nostr_username_discovery_enabled. Off by default.
+    boolean nostr_username_discovery_enabled = false;
+};
+
+enum OverflowPolicy {
+    "DropOldest",
+    "DropNewest",
+};
+
+dictionary PendingQueueConfig {
+    u64 max_pending_per_peer;
+    u64 max_pending_global;
+    u64 pending_ttl_ms;
+    OverflowPolicy overflow_policy;
+};
+
+// Encryption configuration for automatic MLS handling
+dictionary EncryptionConfig {
+    boolean enabled;
+    boolean auto_key_exchange;
+    boolean store_pending;
+    // Fail-closed default (SEC-M3): plaintext operation is an explicit opt-out.
+    boolean require_encryption = true;
+    PendingQueueConfig pending_queue;
+};
+
+// Extended configuration for protocol creation
+dictionary ProtocolConfig {
+    // The app label: keeps this app's peers together on the mesh, and with
+    // the profile selects the storage namespace. Formerly app_id; the wire
+    // field keeps that name. It is public and carries no authority: anyone
+    // nearby can read it and any app can use the same one. It is not the
+    // portal App ID (app_…), which only turns on telemetry and goes in
+    // TelemetryConfig.
+    // A shipped app must keep its value: changing it means fresh storage, a
+    // new identity, and old builds that no longer see new ones.
+    string app_label;
+    // Local profile selector: picks which stored identity this instance runs
+    // as. Never on the wire — the wire identity is `local_address()`, derived
+    // from the identity key in this profile's storage.
+    string profile;
+    boolean ble_enabled;
+    boolean wifi_direct_enabled;
+    boolean internet_enabled;
+    boolean reticulum_enabled;
+    boolean nostr_enabled;
+    boolean prefer_online;
+    u8 initial_ttl;
+    boolean encryption_enabled;
+    boolean auto_key_exchange;
+    boolean store_pending;
+    // Fail-closed default (SEC-M3): plaintext operation is an explicit opt-out.
+    boolean require_encryption = true;
+    u64 max_pending_per_peer;
+    u64 max_pending_global;
+    u64 pending_ttl_ms;
+    OverflowPolicy overflow_policy;
+    // Opt-in (default false): treat a durably-unreachable direct message as
+    // edge-driven after a few reachability probes instead of probing it forever
+    // (15s->600s cap). Zeros steady-state relay traffic to gone peers and makes
+    // a restart skip re-driving a durably-failing backlog, at the cost of the
+    // timed-probe self-recovery guarantee for a silent returning peer. Safe only
+    // where peers always interact or advertise presence on return (e.g. M2M).
+    // See RetryConfig::edge_driven_unreachable_dm.
+    boolean edge_driven_unreachable_dm = false;
+    u32 max_group_members = 256;
+    boolean group_relay_enabled = true;
+    // Whether a relay-synced group may send one O(1) relay broadcast instead
+    // of per-member fan-out. Default ON, but the flag alone never selects the
+    // broadcast: the path additionally requires the connected relay to have
+    // advertised the group_delivery_v3 capability (injected by the bridge via
+    // internet_relay_capabilities). Such a relay answers every broadcast with
+    // a settled per-recipient delivery report, and the SDK re-sends a
+    // per-member copy to every MLS roster member the report does not account
+    // for — so the broadcast keeps a delivery contract. Against an older
+    // relay the gate fails closed and sends take per-member fan-out, which
+    // inherits the full DM ladder — retry, offline push carrying the
+    // ciphertext, park/flush, deferred ACK — at the cost of O(N) frames.
+    // Set false to force per-member fan-out even against a v2 relay.
+    // See GroupConfig::relay_broadcast_enabled for the full rationale.
+    boolean group_relay_broadcast_enabled = true;
+    // Whether an incoming MLS membership commit is REFUSED when the local
+    // admin overlay does not authorize its committer. Off by default, and
+    // enabling it is a decision about partition risk: refusing a commit means
+    // declining the MLS merge, so this device's epoch stays behind every
+    // member that accepted it and MLS cannot heal that — the app has to
+    // re-invite. The check fails open on absent knowledge (no metadata, no
+    // admin role stored) but cannot detect DIVERGENT admin views, so only
+    // enable it for a closed deployment that controls role distribution, and
+    // never on part of a fleet. With it off, unauthorized changes are still
+    // applied and reported via group_unauthorized_membership_change.
+    // See GroupConfig::enforce_admin_commits for the full rationale.
+    // Defaulted so existing callers keep compiling.
+    boolean group_enforce_admin_commits = false;
+    boolean require_transport_identity = false;
+    // Kill switch for the compact binary wire codec (default on). Negotiated
+    // per-peer, so a mixed fleet stays on JSON automatically; decoding of
+    // binary frames is always on regardless. Exposed here so an app can disable
+    // advertising/emitting at runtime without an SDK release if a field interop
+    // issue ever surfaces. Defaulted so existing callers keep compiling.
+    boolean binary_wire_enabled = true;
+    // Kill switch for sealing outgoing Nostr frames into NIP-59 gift wraps
+    // (default on). Unlike the three negotiated switches around it, this one
+    // needs no peer capability on the receive side: the receive path always
+    // unseals gift wraps and always parses legacy frames, so nothing a peer
+    // sends us becomes unreadable whatever this is set to.
+    // With it off, the transport publishes the legacy kind-4 event whose
+    // content is the whole protocol envelope in cleartext -- both usernames,
+    // the app id, the metadata map, the content type and a millisecond
+    // timestamp, readable by every relay, permanently.
+    // Two reasons to turn it off: a relay that rejects kind 1059, and reaching
+    // a peer on a build that predates sealing -- such a peer subscribes with
+    // kinds [4] only, so it is never handed our kind-1059 events and cannot
+    // unseal one, making it unreachable over Nostr while this is on.
+    // Defaulted so existing callers keep compiling.
+    boolean nostr_sealing_enabled = true;
+    // Kill switch for Nostr key-package publication and peer resolution
+    // (default on; only takes effect when nostr_enabled is on, which is off by
+    // default). Buys cold first contact -- reaching a peer known only by
+    // username over Nostr, with no prior key-package exchange -- at the cost of
+    // this install publishing a small set of addressable records at its routing
+    // tag and refreshing them as slots are consumed. Their content is sealed,
+    // but their existence and refresh timing are visible to every relay
+    // published to. Turn it off to keep the transport silent until it has
+    // traffic. Defaulted so existing callers keep compiling.
+    boolean nostr_cold_contact_enabled = true;
+    // Publishes a username discovery record for this install's profile, and
+    // allows resolve_username() to look names up. OFF by default, unlike cold
+    // contact, and it additionally requires cold contact to be on: a claim
+    // points at an address whose key packages a resolver fetches next, so
+    // without them it resolves and then dead-ends.
+    //
+    // Publishing binds a human-readable name to an address in a public place.
+    // That is materially more disclosure than the key-package record's "an
+    // install with this tag exists" -- here the mapping IS the payload. The
+    // record is sealed, so a relay scraping by kind reads nothing, but anyone
+    // who guesses the name computes the tag and reads the claim.
+    //
+    // The directory is NOT authoritative: anyone may claim any name, so
+    // resolution returns the whole set of claimants and a human must confirm
+    // out of band. Defaulted so existing callers keep compiling.
+    boolean nostr_username_discovery_enabled = false;
+    // Kill switch for the compact MLS envelope on encrypted messages (default
+    // on). The end-to-end sibling of binary_wire_enabled with the same shape:
+    // negotiated per-recipient via the key package, parsing of inbound compact
+    // envelopes is always on, and disabling stops advertising and emitting so
+    // both directions fall back to the JSON envelope. Defaulted so existing
+    // callers keep compiling.
+    boolean compact_envelope_enabled = true;
+    // Kill switch for the sealed rich payload (default on): quoted-reply
+    // context, rich media metadata, and forward attribution sealed inside
+    // the MLS ciphertext. Negotiated per-recipient via the key package
+    // (rich_versions); parsing of inbound sealed bodies is always on, and
+    // disabling stops advertising and sealing so rich extras degrade to
+    // being dropped — never sent cleartext. Defaulted so existing callers
+    // keep compiling.
+    boolean rich_payload_enabled = true;
+    // Kill switch for 1:1 MLS crypto-failure recovery (default on): an
+    // undecryptable DM or media chunk is not delivery-ACKed, so the sender
+    // keeps retrying (and each DM resend is re-sealed against the current
+    // session) instead of being told "delivered" for a message that was
+    // dropped. Only an epoch mismatch additionally triggers a rate-limited
+    // session re-key to heal the channel; other failures (AEAD/authentication,
+    // discarded ratchet generations, malformed frames) withhold the ACK but
+    // never re-key. Consequence: message_decryption_failed is advisory and
+    // fires per failed attempt — message_failed is the terminal signal. Note
+    // the re-key trigger is unauthenticated by construction: the epoch is
+    // checked during MLS framing validation, before the sender is verified, so
+    // anyone able to inject a frame can drive a re-key. It is made safe by
+    // being bounded, not by being trusted — confined to that peer's session
+    // slot, one per peer per 30s, destroys no queued message, and reported as
+    // SESSION_REKEY_TRIGGERED. Disabling reverts to the legacy drop-and-ACK
+    // behavior. Defaulted so existing callers keep compiling.
+    boolean crypto_recovery_enabled = true;
+    // How this device carries traffic for other people, once relay_priority
+    // and the battery floors have already decided that it does. Null leaves
+    // every tunable at its core default, and so does any field left null
+    // inside it — see MeshRelayConfig. Applied at construction: the governor
+    // takes its snapshot there, and there is no runtime update path.
+    MeshRelayConfig? mesh_relay = null;
+    // Whether this device holds a neighbour's replication frames for hours,
+    // and under what quotas (docs/spec/custody.md). Null, and any field left
+    // null inside it, keeps the core default: off. Applied at construction.
+    CustodyConfig? custody = null;
+    // Whether the replicated-document layer accepts work. On by default,
+    // now that replication has landed: a space replicates with the peer
+    // whose address names it, and an application that never opens a store
+    // pays nothing at rest and nothing on the wire. This default and the
+    // Rust one move together, because a UDL still saying false would leave
+    // every mobile app opted out of a feature the Rust side considers on.
+    // Defaulted so existing callers keep compiling.
+    boolean data_enabled = true;
+    // Whether a control frame is refused for being stale, and whether a peer
+    // that has proved it signs the freshness-bound payload is held to it.
+    // ON by default: a control frame's signature covers the frame's timestamp,
+    // and a verifier refuses one stamped more than 30 days ago or more than 48
+    // hours ahead of its own clock (issue 403 -- without it, a captured frame
+    // verifies forever, and a recorded session_reset is a repeatable way to
+    // tear down a live session).
+    //
+    // The lever exists because the check is judged against THIS DEVICE's
+    // clock. A device that comes up with an unset one reads every honest peer
+    // as decades in the future and refuses all of them, taking its own control
+    // plane down -- key package exchange included -- until the clock is fixed.
+    // That is not a fault an app can wait for a new SDK release to repair,
+    // which is why it is here rather than internal.
+    //
+    // Turning it off returns this install to pre-403 behaviour exactly:
+    // signatures still verified, nothing refused for its age, session resets
+    // honoured on any verified frame. It gives an attacker back what 403
+    // describes, so it is a diagnosis and recovery tool rather than a setting
+    // to deploy on. Watch for STALE_CONTROL_FRAME security warnings naming
+    // MANY DIFFERENT peers, which is the clock; one peer while others are fine
+    // is that peer. Defaulted so existing callers keep compiling.
+    boolean control_freshness_enforced = true;
+    // Whether service request and response bodies are sealed inside the
+    // recipient's 1:1 MLS session instead of crossing every hop as signed
+    // plaintext (default on). Takes effect only toward a peer that advertised
+    // support in a signed key package, or proved it by sending a sealed
+    // service frame, and only once the session with that peer is confirmed.
+    // Toward everyone else, and before the session confirms, the body still
+    // leaves as signed plaintext, so the first request to a provider this
+    // device has never met is readable by the hops that carry it. Discovery
+    // is never sealed. Routing an inbound sealed service frame does not depend
+    // on this switch. Appended last because the Swift initializer is
+    // positional; defaulted so existing callers keep compiling.
+    boolean encrypt_service_messages = true;
+};
+
+// ========================================================================
+// TELEMETRY
+// ========================================================================
+
+// MLS lifecycle verbosity tier for TelemetryConfig.
+enum MlsVerbosity {
+    "Off",
+    "Lifecycle",
+    "Diagnostic",
+};
+
+// The host operating system, as the telemetry ingest names it. Filled in by
+// the binding from the platform it runs on, never by the application: the
+// ingest keys its per-platform aggregates on it.
+enum TelemetryOs {
+    "Ios",
+    "Android",
+    "Linux",
+    "Macos",
+    "Windows",
+    "Other",
+};
+
+// Application lifecycle states the telemetry pipe draws session boundaries
+// from. `Background` closes a session (summary, then a flush); the first
+// `Active` after a `Background` opens the next one. `Inactive` (iOS, around
+// a notification or a call) is ignored.
+enum AppState {
+    "Active",
+    "Background",
+    "Inactive",
+};
+
+// Configuration for `enable_telemetry`. `api_key` and `app_id` come from the
+// developer portal and are required. This app_id really is the App ID,
+// unlike the mesh app_label, and keeps its name. `os` and `os_major` are
+// filled by the binding. Every other field is optional and falls back to the Rust default
+// when null: app_version "0.0.0", debug false, flush_interval_ms 30000,
+// max_batch_bytes 262144, max_buffered_records 4096, include_device_id
+// false, scrub_ids true, mls_verbosity Lifecycle, metrics_cadence_ms 5000,
+// routing_diagnostic false, mls_sampling_bypass false.
+//
+// `include_device_id` stamps the stable per-install id on every batch so the
+// ingest counts devices rather than sessions. It is a disclosure decision
+// (a "device or other ID" on Google Play, a device identifier under Apple's
+// privacy manifest), which is why it is off by default; see docs/privacy.md.
+//
+// `debug` logs every wire event at debug level under the pipe's log target,
+// on the platform log (logcat, os_log) or stderr, so what leaves the device
+// can be inspected. Nothing is logged to the application.
+dictionary TelemetryConfig {
+    string api_key;
+    string app_id;
+    TelemetryOs os;
+    u16 os_major;
+    string? app_version;
+    boolean? debug;
+    u64? flush_interval_ms;
+    u64? max_batch_bytes;
+    u32? max_buffered_records;
+    boolean? include_device_id;
+    boolean? scrub_ids;
+    MlsVerbosity? mls_verbosity;
+    u64? metrics_cadence_ms;
+    boolean? routing_diagnostic;
+    boolean? mls_sampling_bypass;
+};
+
+// A snapshot of the telemetry pipe's counters. `sent_events` counts events
+// in batches the ingest answered 2xx; `accepted_events` sums the `accepted`
+// count the ingest reported, which is what an invoice is reconciled against.
+// `dropped` counts events lost to the ring buffer, the durable queue's caps,
+// the six-day expiry, a permanent rejection, or everything queued or
+// collected after the ingest reported the application's telemetry toggle off.
+dictionary TelemetryStats {
+    u64 buffered;
+    u64 sent_events;
+    u64 accepted_events;
+    u64 dropped;
+    string session_id;
+    string? last_error;
+    i64? last_flush_at_ms;
+};
+
+// Event callback interface
+callback interface EventCallback {
+    void on_event(string event_json);
+};
+
+// BLE transport callback - notifies platform when outgoing fragments are available.
+// Replaces timer-based polling with event-driven sending.
+callback interface BleTransportCallback {
+    void on_fragments_available();
+};
+
+// WiFi Direct transport callback - notifies platform when outgoing messages are available.
+callback interface WifiDirectTransportCallback {
+    void on_messages_available();
+};
+
+// Reticulum transport callback - notifies platform when outgoing messages are available.
+callback interface ReticulumTransportCallback {
+    void on_messages_available();
+};
+
+// Nostr transport callback - notifies platform when outgoing messages are available.
+callback interface NostrTransportCallback {
+    void on_messages_available();
+};
+
+// Main protocol interface
+interface OfflineProtocol {
+    // Create a new protocol instance
+    [Throws=ProtocolError]
+    constructor(ProtocolConfig config);
+    
+    // Lifecycle management
+    [Throws=ProtocolError]
+    void start();
+    
+    [Throws=ProtocolError]
+    void stop();
+    
+    [Throws=ProtocolError]
+    void pause();
+    
+    [Throws=ProtocolError]
+    void resume();
+    
+    ProtocolState get_state();
+    
+    // Process the protocol (internal message processing)
+    [Throws=ProtocolError]
+    void process();
+    
+    // Event handling
+    void set_event_callback(EventCallback callback);
+
+    string? poll_event();
+
+    void emit_test_event();
+
+    // Enable telemetry: the SDK collects, batches and uploads accepted
+    // events to the ingest itself, on its own background thread. Throws
+    // TelemetryConfigInvalid naming the field when the configuration is
+    // refused. `app_state` is the application's state right now, so a pipe
+    // enabled in the background closes its first session on the next
+    // foreground. Calling it again replaces the running pipe after its
+    // final flush. Batches are durable across a restart once
+    // `initialize_mls` has attached the protocol-state store; before that
+    // they are held in memory. See docs/telemetry.md for what leaves the
+    // device and when.
+    [Throws=ProtocolError]
+    void enable_telemetry(TelemetryConfig config, AppState app_state);
+
+    // Disable telemetry: one final flush (at most three seconds), then the
+    // uploader thread stops and every emit site returns to its
+    // telemetry-off cost. Idempotent.
+    [Throws=ProtocolError]
+    void disable_telemetry();
+
+    // Ask the uploader to flush now. Returns immediately.
+    void flush_telemetry();
+
+    // Flush and wait up to `deadline_ms` for the uploader to finish. Meant
+    // for a binding's background-transition handler that holds an OS
+    // background task; never call it on a UI thread. Returns whether the
+    // uploader finished in time.
+    boolean flush_telemetry_blocking(u64 deadline_ms);
+
+    // The pipe's counters, or null while telemetry is not enabled.
+    TelemetryStats? telemetry_stats();
+
+    // Close the current session: summary, a blocking flush of up to three
+    // seconds, then a fresh session id. Never call it on a UI thread.
+    void end_telemetry_session();
+
+    // Report an application lifecycle transition. Background emits the
+    // session summary and requests a flush; the first Active after it
+    // rotates the session. Returns immediately.
+    void notify_app_state(AppState state);
+
+    // Stop or resume collection without tearing the pipe down. Off, every
+    // emit costs one atomic load and nothing is buffered; what is already
+    // queued still drains.
+    void set_telemetry_enabled(boolean enabled);
+
+    // Stable, opaque per-install telemetry identifier (32 hex chars),
+    // derived from the SDK-managed persistent scrub secret. The secret
+    // itself never crosses the FFI and cannot be recovered from the id.
+    //
+    // Returns null until the persistent secret is available — i.e. before
+    // secure storage is wired via `initialize_mls`, or when persisting the
+    // secret failed this session (the id would not be stable across launches,
+    // so none is exposed). Unaffected by enabling telemetry or by an
+    // app-supplied scrub secret. Stamped on telemetry batches only when
+    // `TelemetryConfig.include_device_id` is set.
+    string? telemetry_install_id();
+
+    // This device's self-certifying address (`off1…`): its `sender` on every
+    // outbound frame, and what peers must use as `recipient` to reach it.
+    //
+    // Derived from the identity key held in this profile's storage, so it is
+    // not chosen by the app and is stable across restarts of the same profile.
+    // Returns null before `initialize_mls`, which is where that storage — and
+    // therefore the key — first becomes available.
+    string? local_address();
+
+    // Messaging
+    [Throws=ProtocolError]
+    string send_message(string recipient, string content, MessagePriority priority, string? reply_to_msg);
+
+    // Rich send surface: like send_message, but accepting SendMessageOptions
+    // (reply context, rich media metadata, forward attribution — sealed
+    // inside the MLS ciphertext for capable recipients, dropped otherwise).
+    [Throws=ProtocolError]
+    string send_message_rich(string recipient, string content, SendMessageOptions options);
+
+    // Forward a message to a new recipient (preserves original sender attribution)
+    [Throws=ProtocolError]
+    string forward_message(string original_message_json, string new_recipient, MessagePriority? priority);
+
+    string? receive_message();
+
+    // Connection requests (transport-agnostic, routed via DORS)
+    [Throws=ProtocolError]
+    string send_connection_request(string recipient, string sender_name, sequence<u8>? key_package, string? initial_message);
+
+    // send_connection_request with application-defined hints. `metadata` is
+    // handed to the recipient's application untouched, as the `metadata`
+    // field of its connection_request_received event; the engine never reads
+    // it. At most 1024 UTF-8 bytes: InvalidArgument beyond that.
+    //
+    // It travels in the same plaintext control frame as initial_message, so
+    // every relay and forwarder that carries the request can read it. A
+    // recipient on a build that predates the field receives the request
+    // without it, so do not depend on it having been seen.
+    [Throws=ProtocolError]
+    string send_connection_request_with_metadata(string recipient, string sender_name, sequence<u8>? key_package, string? initial_message, string? metadata);
+
+    [Throws=ProtocolError]
+    string accept_connection_request(string recipient, string accepter_name, sequence<u8>? key_package);
+
+    [Throws=ProtocolError]
+    string reject_connection_request(string recipient);
+
+    [Throws=ProtocolError]
+    string cancel_connection_request(string recipient);
+
+    // Withdraw a message this device has not finished delivering, so that it
+    // is never sent, or never sent again. Returns whether this device was
+    // still holding it.
+    //
+    // After true, no copy remains on this device that the engine or a
+    // transport would send, in memory or in storage: it is out of the
+    // outbox, the retry queue and the pending-ACK tracker, out of the queue
+    // of messages waiting for a session, which holds plaintext, and out of
+    // every transport's own queue. A launch after the call restores nothing
+    // for the id.
+    //
+    // It cannot recall a copy that has already left: one the platform has
+    // taken to write, one a relay holds in the recipient's mailbox, one
+    // another device is carrying across the mesh, or one the recipient
+    // received and has not acknowledged. Such a copy can still arrive, and
+    // message_delivered still reports it, for the last 256 messages
+    // cancelled since the engine was created. false means this device holds
+    // nothing for the id (delivered, expired, or never its own). No event is
+    // emitted for the cancel.
+    //
+    // A group send that went to each member separately returned one id per
+    // member: cancel each. One carried as a single relay broadcast is not
+    // withdrawn by this call. InvalidArgument for a string that is not a
+    // message id, for a connection request or answer
+    // (cancel_connection_request withdraws a request) and for a file chunk
+    // (cancel_file_transfer).
+    [Throws=ProtocolError]
+    boolean cancel_outgoing_message(string message_id);
+
+    // BLE transport callback (event-driven sending, replaces timer-based polling)
+    void set_ble_transport_callback(BleTransportCallback callback);
+    
+    // Peer-stream (`wifi_direct` slot) transport callback: fires when a body
+    // is queued toward an announced peer, so the platform drains
+    // `wifi_direct_get_next_message` instead of polling. Retained across the
+    // identity rebuild like the BLE one.
+    void set_wifi_direct_transport_callback(WifiDirectTransportCallback callback);
+    
+    // BLE transport operations
+    //
+    // IDENTITY CONTRACT for every `peer_id` / `sender_id` below: it must be an
+    // `off1…` address the peer *proved*, by presenting the signed IDENTITY
+    // characteristic that the DEVICE_ID is cross-checked against. It is not a
+    // label the caller may choose. The core treats these values as the peer's
+    // established transport identity: they are entered into routing state, are
+    // matched against `Message.sender`, and start automatic key exchange. A
+    // value the peer did not prove is either rejected — costing a working
+    // link — or, worse, accepted under a name anyone could claim.
+    //
+    // The bundled BLE managers satisfy this; they announce the address derived
+    // from the proof rather than any advertised string. An application driving
+    // these directly takes on the same obligation.
+    [Throws=ProtocolError]
+    void ble_peer_discovered(string peer_id, i16 rssi);
+
+    // A signal reading from an advertisement, for every scan result. Pass
+    // the peer the link to that advertiser names, and the service data the
+    // advertisement carried under the mesh service UUID, whichever are
+    // known. No key exchange, no outbox flush, and while readings are off,
+    // or when it names no peer announced through `ble_peer_discovered`, it
+    // returns without taking the protocol lock. Such a reading is dropped,
+    // so this never introduces a peer and is outside the identity contract
+    // above.
+    void ble_peer_rssi(string? peer_id, sequence<u8>? node_hash, i16 rssi);
+
+    // Live readings, off by default: `PeerRssi` events and the link
+    // quality they keep current. Off, `ble_peer_rssi` returns at once.
+    void set_peer_rssi_events(boolean enabled);
+
+    // What this device advertises as service data under the mesh service
+    // UUID, so a scanner can attribute its readings. Null until the
+    // identity is open.
+    sequence<u8>? ble_node_hash();
+
+    [Throws=ProtocolError]
+    void ble_peer_lost(string peer_id);
+    
+    [Throws=ProtocolError]
+    void ble_status_changed(boolean is_available);
+    
+    [Throws=ProtocolError]
+    void ble_fragment_received(string sender_id, sequence<u8> fragment);
+
+    BleFragment? ble_get_next_fragment();
+
+    // Diagnostics only: never take a decision on this, it is a racy snapshot.
+    ProtocolLockDiagnostics protocol_lock_diagnostics();
+
+    void ble_return_fragment();
+
+    u32 ble_get_peer_count();
+
+    // Per-peer MTU reporting. Platforms call ble_set_peer_mtu after BLE MTU
+    // negotiation completes for a link, passing the already-header-adjusted
+    // max fragment payload (iOS: peripheral.maximumWriteValueLength; Android:
+    // onMtuChanged's mtu - 3). ble_clear_peer_mtu is called on disconnect.
+    [Throws=ProtocolError]
+    void ble_set_peer_mtu(string peer_id, u32 max_payload);
+
+    [Throws=ProtocolError]
+    void ble_clear_peer_mtu(string peer_id);
+
+    // Monotonic lifetime counter of undersized MTU reports (< BLE_MAX_FRAGMENT_SIZE).
+    // Non-zero means at least one peer's real link capacity is below the Rust
+    // fallback floor — outbound writes to that peer are being dropped by the
+    // controller. Surface in dashboards.
+    u64 ble_undersized_mtu_reports();
+
+    // Monotonic lifetime counter of fragment_message calls that fell back
+    // to the Rust fragment-size floor because no per-peer MTU was on file
+    // AND the recipient is still a registered direct BLE peer. In healthy
+    // operation this should remain zero — both platforms push MTU before
+    // announcing the peer, so by the time a send can reach a live peer
+    // the MTU is already on file. Non-zero means either the MTU-before-
+    // discover ordering invariant regressed, or the recipient → device_id
+    // keying contract broke — every fragmenting send to live peers is
+    // then silently regressing to the 185-byte floor.
+    u64 ble_fragment_fallback_count();
+
+    // Monotonic lifetime counter of sends that found the recipient absent
+    // from the connected BLE peer set *while other peers were connected*.
+    // "No BLE peers at all" is the ordinary offline case and is not counted.
+    // A non-empty peer map missing only this recipient is the suspicious
+    // case: the device is meshing with someone, just not the addressed id.
+    // The dominant cause is a recipient ↔ ble_peer_discovered keying
+    // mismatch, which makes an in-range peer look unreachable and silently
+    // routes the message to Internet. The sibling canary to
+    // ble_fragment_fallback_count: both go non-zero when the id a peer
+    // advertises stops matching the one messages are addressed to.
+    u64 ble_recipient_not_among_peers_count();
+
+    // Internet transport operations
+    [Throws=ProtocolError]
+    void internet_status_changed(boolean is_connected);
+    
+    [Throws=ProtocolError]
+    void internet_message_received(string sender_id, sequence<u8> data);
+    
+    InternetMessage? internet_get_next_message();
+    
+    void internet_confirm_sent(string message_id);
+    
+    void internet_send_failed(string message_id);
+    
+    void internet_send_failed_with_reason(string message_id, string? reason);
+
+    // Internet: relay-sourced presence for a peer (PresenceStatus /
+    // PresenceStatusWithLastSeen answers). online=true re-arms parked
+    // welcomes and flushes queued traffic; online=false parks pending
+    // welcomes without burning retry budget. Emits presence_updated, except
+    // for self, blocked, or empty peer ids (dropped without an event).
+    void internet_peer_presence(string peer_id, boolean online, i64? last_seen_ms);
+
+    // Internet: peers the platform layer should watch via relay presence
+    // queries (CheckPresence) — every peer with an undelivered or
+    // session-unproven MLS welcome.
+    sequence<string> internet_presence_watchlist();
+
+    // Internet: capability tokens from the relay's Authenticated answer
+    // (e.g. "group_delivery_v3"). MUST be called BEFORE
+    // internet_status_changed(true) on each (re)connect — the false→true
+    // flush has to see the capabilities, or the first sends after reconnect
+    // take the capability-less path. Wholesale replace; the SDK clears the
+    // set itself when the Internet transport drops. Relays that predate the
+    // advertisement: pass an empty list (or skip the call — the set is
+    // already empty after a drop).
+    [Throws=ProtocolError]
+    void internet_relay_capabilities(sequence<string> capabilities);
+
+    // Internet: a relay GroupMessageSent settled delivery report, forwarded
+    // as the raw server frame JSON. Correlated by its message_id to an
+    // in-flight group broadcast; members the relay did not reach get a
+    // per-member re-send and the app sees group_message_delivery_report.
+    // A dedicated entry point (not message-plane injection) so it cannot be
+    // forged through the notification ciphertext injector. Reports that
+    // correlate with nothing are ignored; malformed JSON throws.
+    [Throws=ProtocolError]
+    void internet_group_report_received(string report_json);
+
+    // Internet: the relay's AddressDeclared answer — the address it says it
+    // bound to this connection, verbatim. Checked against local_address():
+    // agreement means the relay attributes our frames the same way the core
+    // stamps them, which is what the receiver's transport-identity check
+    // strict-matches. A disagreement emits a RELAY_ADDRESS_BINDING_MISMATCH
+    // security warning and nothing else — a relay that controls the socket
+    // already controls what tearing it down would protect.
+    //
+    // A dedicated entry point (not message-plane injection) so a notification
+    // payload cannot synthesize an acknowledgement.
+    void internet_address_declared(string address);
+
+    // Internet: the relay's AddressError answer — it refused this connection's
+    // address declaration, so the connection stays attributed by account name.
+    // Non-fatal by contract on both sides: existing sessions keep working and
+    // only *new* MLS session establishment over the relay is lost, since the
+    // key-package and welcome frames are identity-checked. Emits a
+    // RELAY_ADDRESS_DECLARATION_REFUSED security warning carrying the relay's
+    // own reason text, which is opaque. No retry — the next reconnect declares
+    // from scratch.
+    void internet_address_declaration_refused(string reason);
+
+    // Fast link (ADR 0038). Brings up a Wi-Fi network between this device and
+    // `peer_id`, a peer with a confirmed session that is reachable over a
+    // live direct link (Bluetooth LE) and has advertised the capability. One
+    // device hosts and the other joins, with credentials sealed in the
+    // session, and the stream over it fills the peer-stream slot, so traffic
+    // moves to it by ordinary transport selection. Returns the link id as
+    // soon as the first step is taken; the outcome arrives as
+    // `fast_link_changed` events for the peer. Track the link by peer: the
+    // id changes once when the host answers with a network it already had.
+    // On iOS a join shows a system prompt and
+    // takes the phone off its own Wi-Fi while the link lasts, so this is the
+    // application's call, never automatic. Refused when the peer has not
+    // advertised it, there is no confirmed session or live direct link, a
+    // peer stream already reaches it, this device can neither host nor join,
+    // or a link with another peer is held.
+    [Throws=ProtocolError]
+    string request_fast_link(string peer_id);
+
+    // Ends the fast link with `peer_id`, telling the peer and this device's
+    // platform. Returns whether there was one.
+    boolean close_fast_link(string peer_id);
+
+    // Peer-stream transport operations (the `wifi_direct` slot)
+    //
+    // A byte stream the platform established to exactly one peer: a Wi-Fi
+    // Direct group socket, a TCP connection over a LAN, AWDL or a routed
+    // mesh. To the engine they are one transport, registered
+    // behind `wifi_direct_enabled`; the slot's name is historical, recorded
+    // as debt in docs/spec/stream-framing.md, which is the contract for
+    // everything below.
+    //
+    // The platform owns the stream, the framing and the preamble. Every frame
+    // is a u32 big-endian length then that many bytes, at most 1 MiB. The
+    // first frame in each direction is the identity assertion this instance
+    // builds with `identity_assertion` and the far side checks with
+    // `verify_identity_assertion`; a peer is announced only under the address
+    // that verification derived, and a stream whose preamble did not verify
+    // carries nothing and is closed.
+    //
+    // The identity contract of the BLE block above applies to `sender_id` and
+    // `peer_id` unchanged: a proved address, never a socket address, a device
+    // name, or an address read from a discovery record. The slot counts as an
+    // available carrier only while a stream has proved a peer, and it queues
+    // for a recipient only while a stream has proved that recipient, so an up
+    // stream layer with no announced peer is not a carrier at all.
+
+    // The platform's stream layer is up (streams can be established) or down.
+    // Down clears every announced link.
+    [Throws=ProtocolError]
+    void wifi_direct_status_changed(boolean is_connected);
+    
+    // One frame body (after the length prefix) arrived on the stream whose
+    // preamble proved `sender_id`.
+    [Throws=ProtocolError]
+    void wifi_direct_message_received(string sender_id, sequence<u8> data);
+    
+    // The next body to frame and write, on the stream that proved
+    // `recipient_id`. Never returns a body for an address no stream proved.
+    WifiDirectMessage? wifi_direct_get_next_message();
+    
+    // A stream's preamble verified and `peer_id` is the address it derived.
+    // One announcement per address: a second stream proving an address that is
+    // already announced is refused or supersedes the first, and the core sees
+    // one announcement and, later, one loss.
+    [Throws=ProtocolError]
+    void wifi_direct_peer_connected(string peer_id);
+    
+    // The announced stream for `peer_id` ended. Called only for a stream that
+    // was announced; a stream that never proved a peer has nothing to report.
+    [Throws=ProtocolError]
+    void wifi_direct_peer_disconnected(string peer_id);
+
+    // Fast link, the platform's half (ADR 0038,
+    // docs/state-machines/fast-link.md). The platform declares what it can
+    // do once it knows its permissions: an Android device that can create a
+    // Wi-Fi Direct group with given credentials hosts and joins, an iPhone
+    // with the Hotspot Configuration entitlement joins. `accept_unrequested`
+    // is the application's `wifiDirect.fastLink` setting: true ("any") takes
+    // part in links a peer starts, false ("requestedOnly") answers a peer's
+    // request or unasked-for offer `declined`, so no join prompt or group ever
+    // appears that this application did not ask for. Until the platform
+    // declares, all are false and every request is refused.
+    void wifi_direct_set_fast_link_roles(boolean can_host, boolean can_join, boolean accept_unrequested);
+
+    // The next instruction for the platform, drained alongside
+    // `wifi_direct_get_next_message` whenever the transport callback fires:
+    // `host` (bring up a network with `ssid` and `passphrase`, admit only
+    // `peer_id`, then report it), `join` (join it, dial `host:port`, claim
+    // `peer_id`) or `close` (end the stream and leave or remove the
+    // network). The passphrase must never be logged.
+    FastLinkDirective? wifi_direct_next_fast_link_directive();
+
+    // The host's network is up and its listener is on `host:port`, a private
+    // or link-local address on that network. The offer goes to the peer.
+    [Throws=ProtocolError]
+    void wifi_direct_fast_link_hosting(string link_id, string host, u16 port);
+
+    // The platform could not do what it was told, or can no longer hold the
+    // link: `declined` (the user refused the join), `failed`, `host_failed`,
+    // `background` (iOS drops a joined network 15 s after the app leaves
+    // the foreground), `lost` (the network went away), `invalid` (the offer
+    // named a network the device is already on), `closed` (the platform
+    // stopped) or `superseded` (a stream other than the link's own proved
+    // the peer first; report it before announcing that stream). Any other
+    // token reads as `failed`; the full list is the
+    // `close` reasons in docs/spec/control-messages.md. The peer is told.
+    void wifi_direct_fast_link_ended(string link_id, string reason);
+
+    // WebRTC Direct listener (ADR 0039, docs/spec/stream-framing.md, section
+    // "Dialling a listener from a browser"). A page on the same network dials
+    // this device from a code it shows, and each dial that proves an address
+    // becomes an ordinary stream in the peer-stream slot above.
+    //
+    // The listener is sans-I/O. The platform owns one UDP socket, bound to a
+    // private or link-local address on the Wi-Fi network (never a wildcard,
+    // whose address cannot go in a code), and the clock:
+    //
+    // - every datagram the socket receives goes to
+    //   `webrtc_direct_datagram_received`, and the listener answers only an
+    //   authenticated check, so the platform never filters;
+    // - after every call here, the platform sends every datagram
+    //   `webrtc_direct_next_datagram` yields, from that socket, and acts on
+    //   every event `webrtc_direct_next_event` yields;
+    // - it calls `webrtc_direct_tick` again within the milliseconds the last
+    //   tick returned, or after any other call here, since a datagram or a
+    //   send can bring the next deadline forward.
+    //
+    // The listener proves who is on each stream; the platform decides which
+    // streams the engine hears about. It keeps a stream table and calls the
+    // `wifi_direct_*` methods above itself: one announcement and, later, one
+    // loss per address; of two dialled streams proving one address the newer
+    // wins and the older is closed without a loss, while against a stream of
+    // another kind the existing one stays; a proved stream counts against the
+    // slot's caps (16 streams, 12 inbound, 4 from one remote IP), and a
+    // stream past a cap, or proving this device's own address, is closed and
+    // never announced. The listener's own events never reach the engine.
+    //
+    // Without the `webrtc-direct` cargo feature (the iOS, Android and Python
+    // packages turn it on) every method below still exists:
+    // `webrtc_direct_open`, `webrtc_direct_datagram_received` and
+    // `webrtc_direct_send` refuse with a message naming the feature, and the
+    // rest return null or do nothing.
+
+    // Opens a listener on the platform's socket at `local_ip:local_port` and
+    // returns its dial code. Only after `initialize_mls`: the code carries
+    // this device's address and the stream's preamble is its identity
+    // assertion. The certificate, ICE username and password are fresh on
+    // every open, and so should the socket be. A listener already open is
+    // replaced once the new one is made: its proved streams end, with
+    // `Closed` events, and its code is dead. A refused open leaves it as it
+    // was. Refused for an address a code cannot name (public, loopback,
+    // wildcard, port 0) or an IP literal with a zone index. Stream ids are
+    // never reused, across listeners too.
+    [Throws=ProtocolError]
+    WebrtcDirectCode webrtc_direct_open(string local_ip, u16 local_port);
+
+    // Closes the listener: a `Closed` event follows for every proved stream,
+    // and its code admits nothing again. Nothing happens with none open.
+    void webrtc_direct_close();
+
+    // One datagram the listener's socket received from `source_ip:source_port`.
+    // Refused only when no listener is open or the source is not an IP
+    // literal (without a zone index). A datagram to send names none either:
+    // for a link-local destination the platform adds its socket's own.
+    [Throws=ProtocolError]
+    void webrtc_direct_datagram_received(string source_ip, u16 source_port, sequence<u8> data);
+
+    // The next datagram to send from the listener's socket, or null.
+    WebrtcDirectDatagram? webrtc_direct_next_datagram();
+
+    // The next listener event, or null. See `WebrtcDirectEvent`.
+    WebrtcDirectEvent? webrtc_direct_next_event();
+
+    // Sends one message body on a proved stream; the listener frames it.
+    // Refused for a stream that is not proved or has ended, a body that
+    // cannot be one frame, or one that would put more than 8 MiB behind the
+    // channel. That last refusal leaves the stream open: the body is
+    // dropped, as a TCP stream's writer drops one past its bound.
+    [Throws=ProtocolError]
+    void webrtc_direct_send(u64 stream, sequence<u8> body);
+
+    // Ends one stream. A `Closed` event follows if it was proved.
+    void webrtc_direct_close_stream(u64 stream);
+
+    // Fires the listener's due timers, and returns how many milliseconds
+    // until the next call is needed, or null when nothing is timed (no
+    // listener, or no dial in progress).
+    u32? webrtc_direct_tick();
+
+    // ------------------------------------------------------------------
+    // Real-time links (ADR 0040, docs/spec/realtime-link.md)
+    // ------------------------------------------------------------------
+    //
+    // One connection to a peer on the same network, for traffic that is
+    // worthless late: a pointer, game input, a live position. Nothing on it
+    // is stored, and nothing on it passes through the message engine.
+    //
+    // One device calls `realtime_open`. The other hears a
+    // `realtime_link_offered` event and calls `realtime_accept` or
+    // `realtime_close`. Each gives a UDP socket it has bound to a private or
+    // link-local address, one socket for each link, never a wildcard. From
+    // then on, each platform:
+    //
+    // - gives every datagram the socket receives to
+    //   `realtime_datagram_received`;
+    // - after every call here, sends every datagram `realtime_next_datagram`
+    //   yields and acts on every event `realtime_next_event` yields;
+    // - calls `realtime_tick` again within the milliseconds the last tick
+    //   returned. A tick that returns null means the link is gone and the
+    //   socket can be closed.
+    //
+    // These calls never wait for the message engine, except open, accept and
+    // close. A library built without the `webrtc-direct` cargo feature refuses
+    // them, and tells peers it has no real-time links.
+
+    // Offers a link and returns its id. Refused when the peer has not
+    // advertised real-time links, or there is no confirmed session or live
+    // direct link with it. An offer not answered in 30 seconds ends.
+    [Throws=ProtocolError]
+    string realtime_open(string peer_id, string local_ip, u16 local_port);
+
+    // Accepts an offered link. Refused when no offer with this id waits.
+    [Throws=ProtocolError]
+    void realtime_accept(string link_id, string local_ip, u16 local_port);
+
+    // Declines an offer, or ends a link. An `Ended` event follows for a link.
+    void realtime_close(string link_id);
+
+    // Sends the current value for `key`, 1 to 1,024 bytes. It may be lost and
+    // is never sent again, and a newer one replaces it while it waits. Send
+    // whole state, such as a running total, not a step.
+    [Throws=ProtocolError]
+    void realtime_send_latest(string link_id, u8 key, sequence<u8> data);
+
+    // Sends a message, 1 to 1,024 bytes, that arrives once and in order while
+    // the link lasts. Refused when 1 MiB already waits.
+    [Throws=ProtocolError]
+    void realtime_send_reliable(string link_id, sequence<u8> data);
+
+    // One datagram the link's socket received from `source_ip:source_port`.
+    [Throws=ProtocolError]
+    void realtime_datagram_received(string link_id, string source_ip, u16 source_port, sequence<u8> data);
+
+    // The next datagram to send from the link's socket, or null.
+    WebrtcDirectDatagram? realtime_next_datagram(string link_id);
+
+    // The link's next event, or null.
+    RealtimeEvent? realtime_next_event(string link_id);
+
+    // Fires the link's due timers, and returns how many milliseconds until
+    // the next call is needed, or null when the link is gone.
+    u32? realtime_tick(string link_id);
+
+    // Reticulum transport callback (event-driven sending)
+    void set_reticulum_transport_callback(ReticulumTransportCallback callback);
+
+    // Reticulum transport operations
+    [Throws=ProtocolError]
+    void reticulum_status_changed(boolean is_connected);
+
+    [Throws=ProtocolError]
+    void reticulum_message_received(string sender_id, sequence<u8> data);
+
+    ReticulumMessage? reticulum_get_next_message();
+
+    void reticulum_confirm_sent(string message_id);
+
+    void reticulum_send_failed(string message_id);
+
+    void reticulum_send_failed_with_reason(string message_id, string? reason);
+
+    // Reticulum: the gateway's AddressDeclared answer — the address it says
+    // it bound to this connection, verbatim. Checked against local_address():
+    // agreement means the gateway attributes our frames the way the core
+    // stamps them and answers presence about an address we hold. A
+    // disagreement emits a GATEWAY_ADDRESS_BINDING_MISMATCH security warning
+    // (once per five minutes while it persists, since the bridge reconnects
+    // on its ladder) and nothing else — a gateway that controls the socket
+    // already controls
+    // what tearing it down would protect. What the bridge acts on is its own
+    // and is narrower: it does not report the carrier available unless the
+    // session was bound.
+    //
+    // A dedicated entry point (not message-plane injection) so a delivered
+    // frame cannot synthesize an acknowledgement.
+    void reticulum_address_declared(string address);
+
+    // Reticulum: the gateway's AddressError answer — it refused this
+    // connection's address declaration. Unlike the relay's refusal this is
+    // NOT a degraded-but-working connection: an unproved session may submit
+    // and be told a verdict, and is never registered as a recipient, so the
+    // bridge leaves the carrier unavailable. Emits
+    // GATEWAY_ADDRESS_DECLARATION_REFUSED (once per five minutes while the
+    // refusal persists), which is what explains a transport
+    // that stays down while its socket connects fine. The gateway's own
+    // wording is opaque and never travels onto the event.
+    void reticulum_address_declaration_refused(string reason);
+
+    // Reticulum: capability tokens from the gateway's Capabilities answer
+    // (e.g. "gateway_v1", "backbone_reticulum_v1"). A backbone_<kind>_v1
+    // token says what stands behind the daemon; the SDK stores it and reads
+    // nothing from it, and a kind it does not know is kept like any other
+    // token. MUST be called BEFORE reticulum_status_changed(true) on each
+    // attach: the contract's own ordering, so a device never drains into a
+    // gateway whose features it has not been told. Wholesale replace; the
+    // SDK clears the set itself when
+    // the transport drops. Bounded like the relay's (64 tokens of 128 bytes)
+    // and kept in its own set, so a token from whatever box is on the venue
+    // Wi-Fi cannot open the relay's group-broadcast gate.
+    [Throws=ProtocolError]
+    void reticulum_gateway_capabilities(sequence<string> capabilities);
+
+    // Reticulum: gateway-sourced presence for a peer (PresenceStatus).
+    // online=true records the fact against this carrier and re-drives that
+    // peer's parked messages OVER THIS CARRIER, because it is the one that
+    // just proved it can reach them; online=false parks pending welcomes
+    // without burning retry budget. Emits presence_updated with
+    // source: reticulum, except for self, blocked, or empty peer ids.
+    void reticulum_peer_presence(string peer_id, boolean online, i64? last_seen_ms);
+
+    // Reticulum: peers the platform should watch via a gateway CheckPresence
+    // query. The same set internet_presence_watchlist returns, through its
+    // own entry point: the set is "who this device is waiting to hear about",
+    // which does not depend on who is asked.
+    sequence<string> reticulum_presence_watchlist();
+
+    // Nostr transport callback (event-driven sending)
+    void set_nostr_transport_callback(NostrTransportCallback callback);
+
+    // Nostr transport operations
+    [Throws=ProtocolError]
+    void nostr_status_changed(boolean is_connected);
+
+    [Throws=ProtocolError]
+    void nostr_message_received(string sender_id, sequence<u8> data);
+
+    // Preferred over nostr_message_received: `created_at` is the relay event's
+    // unix-seconds timestamp, which advances the persisted receive watermark
+    // that bounds how far back the next subscription's `since` reaches.
+    [Throws=ProtocolError]
+    void nostr_message_received_at(string sender_id, sequence<u8> data, i64 created_at);
+
+    NostrMessage? nostr_get_next_message();
+
+    void nostr_confirm_sent(string message_id);
+
+    void nostr_send_failed(string message_id);
+
+    void nostr_send_failed_with_reason(string message_id, string? reason);
+
+    string? nostr_get_public_key();
+
+    string? nostr_get_subscription_filter(string subscription_id);
+
+    // Returns the next pending key-package resolution query, or null. The
+    // platform sends `req_json` to its relays, keeps the subscription open
+    // under `query_id`, and routes matching events back via
+    // nostr_query_event_received.
+    NostrQuery? nostr_get_next_query();
+
+    // Delivers one event received on a resolution query's subscription.
+    // `event_json` is the event object (the third element of the relay's
+    // ["EVENT", sub_id, {...}] message), passed through verbatim.
+    [Throws=ProtocolError]
+    void nostr_query_event_received(string query_id, string event_json);
+
+    // Releases a resolution query once the relay signals end-of-stored-events.
+    // The platform should also send ["CLOSE", query_id].
+    void nostr_query_completed(string query_id);
+
+    // Transport management
+    [Throws=ProtocolError]
+    void remove_transport(TransportType transport_type);
+    
+    sequence<string> get_active_transports();
+    
+    // Legacy no-op retained only for source/ABI compat. Every field of
+    // `metrics` (including the 12 extended optional fields) is discarded.
+    // Read live data via `get_transport_metrics(...)` instead. Scheduled
+    // for removal in the v1.0 release.
+    [Throws=ProtocolError]
+    void update_transport_metrics(TransportType transport_type, TransportMetrics metrics);
+    
+    // DORS decision support
+    boolean should_escalate_to_wifi();
+    
+    // Media and file transfer
+    [Throws=ProtocolError]
+    string send_media(string recipient, sequence<u8> file_data, string file_name, ContentType content_type, MediaMetadata? media_metadata);
+
+    // Rich media send surface: like send_media, but accepting MediaSendOptions
+    // (caption, reply threading, quoted-reply context, forward attribution,
+    // caller-supplied file_id). Rich fields travel sealed inside the chunk-0
+    // MLS ciphertext toward rich-capable recipients and are silently dropped
+    // otherwise — never sent cleartext.
+    [Throws=ProtocolError]
+    string send_media_rich(string recipient, sequence<u8> file_data, string file_name, ContentType content_type, MediaSendOptions options);
+
+    [Throws=ProtocolError]
+    string send_file(string recipient, sequence<u8> file_data, string file_name);
+
+    // The path twin of send_file: the Rust core reads the file (a path or a
+    // file:// URI), so the bytes never cross the JS/native bridge as base64.
+    // The read is whole-file, not streamed. A missing file, anything that is
+    // not a regular file, and a file over the 100 MiB transfer limit return
+    // InvalidArgument before a byte is read.
+    [Throws=ProtocolError]
+    string send_file_from_path(string recipient, string file_path, string file_name);
+
+    [Throws=ProtocolError]
+    void process_file_chunk(string file_id, u32 chunk_index, u32 total_chunks, u64 file_size, string file_name, string file_checksum, sequence<u8> data);
+    
+    FileProgress? get_file_progress(string file_id);
+    
+    [Throws=ProtocolError]
+    void finalize_file(string file_id);
+    
+    [Throws=ProtocolError]
+    void cancel_file_transfer(string file_id);
+    
+    // Network visualization and metrics
+    [Throws=ProtocolError]
+    NetworkTopology get_topology();
+    
+    sequence<MessageStats> get_message_stats();
+    
+    f32 get_delivery_success_rate();
+    
+    u64 get_median_latency();
+    
+    u8 get_median_hops();
+    
+    // Battery and device management.
+    //
+    // This is the feed for every battery-dependent policy in the SDK: DORS
+    // energy scoring, relay promotion/demotion, the message-forwarding
+    // battery floor, and the telemetry device-capability snapshot. No
+    // transport can observe the host's battery, so until one of these is
+    // called each of those policies runs in its unknown-level branch.
+    //
+    // Prefer set_battery_state: a charging device is deliberately excused the
+    // soft relay battery floor, so reporting the level alone strips relay
+    // duty from plugged-in devices that should keep it.
+    [Throws=ProtocolError]
+    void set_battery_level(u8 level);
+
+    [Throws=ProtocolError]
+    void set_battery_state(u8 level, boolean is_charging);
+
+    u8? get_battery_level();
+
+    boolean get_is_charging();
+
+    // Relay management
+    [Throws=ProtocolError]
+    void set_relay_priority(RelayPriority priority);
+
+    RelayPriority get_relay_priority();
+
+    // Whether this device carries other people's traffic, and under what
+    // conditions it takes the relay role. Applies to the next role
+    // evaluation and the next forwarding decision — no restart needed.
+    [Throws=ProtocolError]
+    void update_relay_config(RelayConfig config);
+
+    RelayConfig get_relay_config();
+
+    boolean is_relay();
+    
+    // Transport metrics (per-transport detailed stats)
+    TransportMetrics? get_transport_metrics(TransportType transport_type);
+    
+    // Manual transport control
+    [Throws=ProtocolError]
+    void force_transport(TransportType transport_type);
+    
+    void release_transport_lock();
+    
+    // Configuration updates (runtime)
+    [Throws=ProtocolError]
+    void update_dors_config(DorsConfig config);
+    
+    DorsConfig get_dors_config();
+    
+    // Reliability configuration updates
+    [Throws=ProtocolError]
+    void update_ack_config(AckConfig config);
+    [Throws=ProtocolError]
+    void update_retry_config(RetryConfig config);
+    [Throws=ProtocolError]
+    void update_dedup_config(DedupConfig config);
+    
+    // Reliability statistics for monitoring
+    DedupStats get_dedup_stats();
+    u64 get_pending_ack_count();
+    u64 get_retry_queue_size();
+
+    // Mesh forwarding: what this device is carrying, and under what tunables.
+    //
+    // Both read through to the core. get_mesh_relay_tunables reports the
+    // governor's own snapshot rather than a copy held on this side, so it
+    // cannot answer with something forwarding is not actually using — a
+    // getter that round-trips its caller's own input proves nothing.
+    //
+    // It returns MeshRelayTunables, whose fields are all required, and not the
+    // all-optional MeshRelayConfig that goes in. An optional-valued answer
+    // would make every caller write its own fallback for an absent field, and
+    // those fallbacks are duplicated defaults that drift from the core — the
+    // exact thing the optional *input* exists to prevent.
+    MeshRelayStats get_mesh_relay_stats();
+    MeshRelayTunables get_mesh_relay_tunables();
+
+    // Custody: what this device holds for its neighbours and has done as a
+    // depositor (docs/spec/custody.md). Read through to the core.
+    CustodyStats get_custody_stats();
+    // Drops every held frame and resets the custody counters. Callable on
+    // its own; the data layer's wipe_all() calls it too, because a custody
+    // store that survived a logout would hold other people's traffic past
+    // the point the user asked for erasure. Attempts every record and fails
+    // only when one could not be deleted.
+    [Throws=ProtocolError]
+    void erase_custody();
+    
+    // ========================================================================
+    // MLS (END-TO-END ENCRYPTION) OPERATIONS
+    // ========================================================================
+    
+    // Initialize MLS with separate secure and install-scoped state providers.
+    [Throws=ProtocolError]
+    void initialize_mls(
+        MlsStorageProvider secure_storage,
+        ProtocolStateStorageProvider protocol_state_storage
+    );
+
+    // Initialize MLS over the SDK's built-in file stores, for a host with a
+    // filesystem and no platform keystore (a headless Linux service). The MLS
+    // store opens at `mls_root`, every record sealed under `store_key` (32
+    // bytes, never all zero); the protocol-state store opens at `state_root`.
+    // Both use the account directory derived from this instance's app_label and
+    // profile. `mls_root` must survive an upgrade (it holds the identity);
+    // `state_root` should be removed with the installation.
+    //
+    // Same lifecycle as initialize_mls: before start(), idempotent, and a
+    // repeated call opens nothing. No refusal changes or deletes a record.
+    // Refusals map onto existing variants.
+    //
+    // InvalidArgument: an empty root; roots that are one directory or one
+    // inside the other; a key that is not 32 bytes. Roots are compared as
+    // spelled before anything is created, and again as directories once
+    // both exist, because a volume that folds case makes one directory of
+    // two spellings. That second refusal leaves the directory it created.
+    //
+    // InvalidConfiguration, before anything is created: protocol state with
+    // no MLS record beside it (a state root kept from another store, or an
+    // mls_root that was lost), or an account directory that cannot be read.
+    // As each store opens, MLS first: a directory that cannot be created
+    // (the message names the path), a wrong key, or a key check that cannot
+    // prove the key. After both opened: protocol state that belongs with
+    // another MLS store. The first open of a pair binds the two with one
+    // pairing id, and later opens compare the ids. When either store holds
+    // no id, or the ids differ, the state root is asked whether its sealed
+    // records open under this MLS store's record key, and one that opens
+    // admits it. State that belongs with another MLS store is refused
+    // because the engine deletes what its restore reads of it, queued and
+    // parked messages among them. A refusal
+    // after the MLS store opened leaves its directory, lock file and key
+    // check, and no record, so the first refusal above still applies to a
+    // retry.
+    //
+    // A damaged record key is not refused, on the launch that finds it or
+    // on any launch after while the MLS root keeps its pairing file.
+    // Nothing opens the state sealed under it again, so a refusal would save
+    // no record, and the engine's new key and its settlement of that state
+    // as failed is how the application learns which messages were lost. What that launch cannot delete stays sealed
+    // under the lost key, and the pairing ids, not those records, say the
+    // state is still this identity's.
+    //
+    // InvalidState: another store already holds the directory, in this
+    // process or another; start() has already run; or close_file_stores()
+    // has.
+    [Throws=ProtocolError]
+    void initialize_mls_with_file_stores(
+        string mls_root,
+        string state_root,
+        bytes store_key
+    );
+
+    // Release the built-in file stores this instance opened: both directory
+    // locks, at once, while the instance still exists. Freeing the instance
+    // releases them too, but when a host object is freed is the host
+    // runtime's decision (a kept reference, a callback cycle, an exception
+    // that still names it), and until then every later instance over the
+    // same directories is refused.
+    //
+    // Only after stop(): InvalidState otherwise. The instance cannot run
+    // again afterwards: start(), enable_telemetry() and both initialize_mls
+    // entry points are refused with InvalidState, and the next run needs a
+    // new instance. Idempotent. A no-op on an instance that never opened
+    // the file stores, which stays usable. An engine lock poisoned by a
+    // panic counts as stopped: stop() cannot take it again, and the
+    // directories must not wait for the instance to be freed.
+    //
+    // Nothing a closed instance is asked to do afterwards is persisted. A
+    // call that needs its stores fails; one for which the engine treats
+    // persistence as best effort completes in memory only.
+    //
+    // Disables telemetry first, exactly as disable_telemetry() does, so it
+    // can block for the uploader's final flush (up to three seconds): the
+    // uploader keeps its queue in the protocol-state store. Call it off the
+    // main thread.
+    [Throws=ProtocolError]
+    void close_file_stores();
+
+    // End this instance's use of its stores, whichever kind it runs over:
+    // the built-in file stores (as close_file_stores() does it) or the
+    // providers passed to initialize_mls().
+    //
+    // When it returns, everything the engine had batched is written, no call
+    // into a provider is in flight, and none will be made: a later call is
+    // refused before it reaches the provider. Without it the engine's last
+    // writes happen when the instance is freed, which is the host runtime's
+    // decision and can come a second after stop() returned. An application
+    // that deletes its storage in between finds a record written back into
+    // the directory it just erased. Call this after stop() and before any
+    // wipe.
+    //
+    // Only after stop(): InvalidState otherwise. The instance cannot run
+    // again afterwards, exactly as after close_file_stores(). Idempotent,
+    // and a no-op on an instance that was never given stores.
+    //
+    // Disables telemetry first, so it can block for the uploader's final
+    // flush (up to three seconds); a flush that overruns is cut off by the
+    // close, not waited for. Call it off the main thread.
+    [Throws=ProtocolError]
+    void close_stores();
+    
+    // Check if MLS is initialized
+    boolean is_mls_initialized();
+    
+    // Generate a key package for distribution to others
+    [Throws=ProtocolError]
+    MlsKeyPackageBundle mls_generate_key_package();
+    
+    // Get an existing key package or generate a new one
+    [Throws=ProtocolError]
+    MlsKeyPackageBundle mls_get_or_create_key_package();
+    
+    // Import a contact's key package (for initiating encrypted sessions)
+    [Throws=ProtocolError]
+    void mls_import_key_package(string user_id, sequence<u8> key_package_data);
+    
+    // Get pending key packages that need to be uploaded to server
+    sequence<MlsKeyPackageBundle> mls_get_pending_key_packages();
+    
+    // Mark a key package as synced to server
+    [Throws=ProtocolError]
+    void mls_mark_key_package_synced(string package_id);
+    
+    // Check if a 1:1 session exists with another user
+    boolean mls_has_session(string other_user_id);
+    
+    // Check if a pending key package is available for a peer
+    boolean has_pending_key_package(string peer_id);
+    
+    // Return the current establishment state for a peer (for UI/retry when SessionNotReady)
+    [Throws=ProtocolError]
+    EstablishmentState get_establishment_state(string peer_id);
+    
+    // Establish a secure session with a peer (high-level API)
+    // Returns the Welcome message if session was created, null if session already exists
+    // Throws if no key package is available for the peer
+    [Throws=ProtocolError]
+    MlsWelcomeMessage? establish_secure_session(string peer_id);
+    
+    // Rotate the 1:1 session with a peer, advancing post-compromise security.
+    // Returns true when the rotation was driven, false when the per-peer rate
+    // limit window has not lapsed yet (not an error; call again later).
+    // Throws if encryption is not initialized, the peer is blocked, there is
+    // no session to rotate, or no transport carried the reset. A rotation that
+    // throws changes nothing: the session is left intact and the window
+    // unspent, so rotate while the peer is reachable and retry later.
+    [Throws=ProtocolError]
+    boolean rekey_session(string peer_id);
+    
+    // Create a 1:1 session with another user (returns Welcome to send)
+    [Throws=ProtocolError]
+    MlsWelcomeMessage mls_create_session(string other_user_id);
+    
+    // Join a session using a Welcome message
+    [Throws=ProtocolError]
+    MlsGroupInfo mls_join_session(MlsWelcomeMessage welcome);
+    
+    // Encrypt a message for a 1:1 session
+    [Throws=ProtocolError]
+    MlsEncryptedMessage mls_encrypt_for_user(string other_user_id, sequence<u8> plaintext);
+    
+    // Decrypt a message from a 1:1 session
+    [Throws=ProtocolError]
+    sequence<u8>? mls_decrypt_from_user(MlsEncryptedMessage encrypted);
+    
+    // List all active 1:1 sessions
+    sequence<string> mls_list_sessions();
+    
+    // Delete a 1:1 session
+    [Throws=ProtocolError]
+    void mls_delete_session(string other_user_id);
+    
+    // Get a pending Welcome message that needs to be sent
+    MlsWelcomeMessage? mls_get_pending_welcome(string other_user_id);
+    
+    // Clear a pending Welcome message after sending
+    [Throws=ProtocolError]
+    void mls_clear_pending_welcome(string other_user_id);
+    
+    // Decrypt any encrypted message (auto-detects session vs group)
+    [Throws=ProtocolError]
+    sequence<u8>? mls_decrypt(MlsEncryptedMessage encrypted);
+    
+    // Process a Welcome message (auto-detects session vs group)
+    [Throws=ProtocolError]
+    MlsGroupInfo mls_process_welcome(MlsWelcomeMessage welcome);
+    
+    // ========================================================================
+    // IDENTITY AND SIGNING OPERATIONS
+    // ========================================================================
+    
+    // Get the identity public key (Ed25519, 32 bytes).
+    // This is the public key used for MLS operations and can be shared with others.
+    [Throws=ProtocolError]
+    sequence<u8> get_identity_public_key();
+
+    // Seal this device's identity key so it can be moved to another device
+    // (ADR 0044). Returns "OPID" || version || nonce || ciphertext,
+    // XChaCha20-Poly1305 under a key derived from wrapping_key. The private
+    // key never crosses this boundary in the clear.
+    //
+    // wrapping_key is exactly 32 bytes of key material, NOT a passphrase:
+    // nothing here stretches it, so derive it with a password KDF if it
+    // starts as something a person types. Whoever holds the blob and that
+    // key is this user, permanently: an address cannot be rotated.
+    //
+    // The blob is the identity and nothing else. No session, group or
+    // message is in it. One identity runs on one device: once the other
+    // device has started, stop this one and erase it. Two devices answering
+    // as one address tear down each other's sessions.
+    //
+    // MlsNotInitialized before initialize_mls; InvalidArgument for a
+    // wrapping key that is not 32 bytes.
+    [Throws=ProtocolError]
+    sequence<u8> export_identity(sequence<u8> wrapping_key);
+
+    // Open an identity export and stage it, so that the next initialize_mls
+    // (or initialize_mls_with_file_stores) installs it and this device takes
+    // the exported address, which is returned. Call it after constructing
+    // the instance and before initializing MLS.
+    //
+    // An import only ever fills an empty store. Initialization fails with
+    // InvalidState over a store that already holds a different identity,
+    // with nothing written, and keeps failing on this instance: it never
+    // replaces a key and never falls back to minting one. Erase the store
+    // first. A fresh install is empty, except where the platform keeps the
+    // store across an uninstall, as the iOS Keychain does. A store that
+    // already holds this same identity is left as it is.
+    //
+    // The device starts with the address and nothing else: each 1:1 session
+    // is rebuilt when either side next writes, and groups are rejoined by
+    // being removed and added again.
+    //
+    // InvalidArgument for a blob that is not an export, is a layout this
+    // build does not know, or does not open under wrapping_key (a wrong key
+    // and a damaged blob are one answer). InvalidState after MLS is
+    // initialized.
+    [Throws=ProtocolError]
+    string import_identity(sequence<u8> blob, sequence<u8> wrapping_key);
+    
+    // DEPRECATED: use the namespace-level derive_address instead.
+    // Returns the same "off1..." address, but accepts any input length rather
+    // than rejecting keys that are not 32 bytes.
+    string derive_user_id_from_public_key(sequence<u8> public_key);
+    
+    // Sign arbitrary data with the identity private key (Ed25519).
+    // Returns the signature as raw bytes (64 bytes).
+    [Throws=ProtocolError]
+    sequence<u8> sign_data(sequence<u8> data);
+
+    // sign_data over `bytes`. sequence<u8> generates List<UByte> on Kotlin,
+    // one boxed object per byte, and [UInt8] on Swift; a payload of tens of
+    // megabytes then exhausts the Android heap before anything is signed.
+    // `bytes` is ByteArray / Data with no per-element cost. Same key, same
+    // Ed25519 signature as sign_data for the same input.
+    [Throws=ProtocolError]
+    bytes sign_data_bytes(bytes data);
+
+    // This identity's assertion over signed_data: the whole
+    // publicKey(32) || signature(64) || signedData layout, built in the
+    // core so no bridge assembles it. A Bluetooth LE peripheral serves it
+    // from the Identity characteristic; a peer-stream transport sends it
+    // first. signed_data means nothing to a verifier and may be empty.
+    // Throws MlsNotInitialized when there is no identity to sign with.
+    [Throws=ProtocolError]
+    sequence<u8> identity_assertion(sequence<u8> signed_data);
+
+    // The signed proof this device presents to attach to a gateway. Give it
+    // the 32-byte challenge the gateway minted for this connection; it
+    // returns the address, identity public key and signature for
+    // DeclareAddress. The bridge base64-encodes the two byte fields and does
+    // not build the signed bytes: the payload commits this device's address
+    // under a domain that must never be confusable with the relay's, so the
+    // construction exists once, pinned by conformance vectors CI runs.
+    // Throws InvalidArgument for a challenge that is not 32 bytes (a routine
+    // that signs whatever bytes a remote party chose is a signing oracle),
+    // and MlsNotInitialized when there is no identity to declare.
+    [Throws=ProtocolError]
+    GatewayAddressDeclaration gateway_address_declaration(sequence<u8> challenge);
+    
+    // Verify a signature against a public key.
+    // Returns true if the signature is valid, false otherwise.
+    [Throws=ProtocolError]
+    boolean verify_signature(sequence<u8> public_key, sequence<u8> data, sequence<u8> signature);
+
+    // verify_signature over `bytes`, for the same reason as sign_data_bytes.
+    [Throws=ProtocolError]
+    boolean verify_signature_bytes(bytes public_key, bytes data, bytes signature);
+
+    // Build an invite blob for this identity: an opaque base64url string.
+    // Apps own the container; the recommended form is one parameter,
+    // <app-scheme>://connect?c=<blob>, so it composes with an existing route.
+    //
+    // Sign it (sign = true) when the invite may travel WITHOUT its issuer --
+    // a link forwarded through a third party -- because the signature binds
+    // the petname to the key, so a forwarded invite cannot save Alice's key
+    // under the name "Bob". Leave it unsigned for a QR shown phone to phone:
+    // the physical channel already authenticates it, and an app that lets the
+    // user confirm the name has made the user the authority over it. Signing
+    // costs about 90 characters.
+    //
+    // Carries no key package by design: an MLS init key is single-use and a QR
+    // code is static, so pairing them guarantees a collision the moment two
+    // people scan the same code. Carries no expiry either -- a printed QR that
+    // stops working is a bug.
+    //
+    // The parameter is `sign` and NOT `signed` because a UDL parameter name is
+    // emitted verbatim as a C parameter name in the generated FFI header, and
+    // `signed` is a C type specifier: `int8_t signed` fails to compile and
+    // takes the whole offline_protocolFFI module down with it, so every iOS
+    // consumer of the generated bindings breaks, not just this call. Rust,
+    // Kotlin, Swift and Python all accept the name, so only the iOS bridge
+    // typecheck catches it. Do not rename it back.
+    [Throws=ProtocolError]
+    string create_invite(string? petname, boolean sign);
+
+    // Resolve a username to the set of devices claiming it. Returns true if
+    // this call started the lookup, false if it joined one already in flight.
+    // BOTH mean an answer is coming: exactly one username_resolved event
+    // follows either way. Every case where no event will ever arrive throws
+    // instead -- InvalidConfiguration when discovery is off, InvalidState when
+    // too many lookups are in flight, NotStarted when the protocol is not
+    // running, and InvalidArgument when the string is not a claimable username
+    // -- so a caller awaiting the event is never left waiting on one that has
+    // no trigger. The four are distinct because they call for different
+    // handling: never, later, after start(), and not-with-that-name.
+    //
+    // The answer arrives as ONE username_resolved event carrying EVERY
+    // verified claim. There is deliberately no "best" claim and no ordering:
+    // anyone may publish any name, so what comes back is a set of assertions
+    // for a human to arbitrate, not a lookup result. An app that silently
+    // takes the first entry has turned a non-authoritative directory into an
+    // authoritative-looking one -- worse than not shipping it, because the
+    // user then believes the name was verified when only a key ever was.
+    //
+    // Store the ADDRESS the user confirms, never the name: a name can be
+    // re-claimed by anyone tomorrow, an address is self-certifying.
+    [Throws=ProtocolError]
+    boolean resolve_username(string username);
+
+    // ========================================================================
+    // PRESENCE, TYPING INDICATORS, AND READ RECEIPTS
+    // ========================================================================
+
+    // Send a presence update to a peer via the protocol (routed through DORS).
+    // Returns the message ID.
+    [Throws=ProtocolError]
+    string send_presence_update(string recipient, PresenceStatus status);
+
+    // Send a typing indicator to a peer via the protocol (routed through DORS).
+    // `conversation_id` is opaque to the SDK: it is carried to the peer and
+    // echoed back on the event, never parsed or routed on. Pick a stable key
+    // — the peer's address is a reasonable default for a DM, the group id for
+    // a group. Do not derive it from a display name: those change.
+    // For group chats, conversation_id should be the group_id.
+    // Returns the message ID.
+    [Throws=ProtocolError]
+    string send_typing_indicator(string recipient, string conversation_id, boolean is_typing);
+
+    // Send a read receipt to a peer via the protocol (routed through DORS).
+    // Indicates that the given messages have been read.
+    // Returns the message ID.
+    [Throws=ProtocolError]
+    string send_read_receipt(string recipient, sequence<string> message_ids);
+
+    // ========================================================================
+    // GROUP MESSAGING (MLS-encrypted, transport-agnostic)
+    // ========================================================================
+
+    // Create a new MLS group
+    [Throws=ProtocolError]
+    MlsGroupInfo create_group(string group_name);
+
+    // Send an MLS-encrypted message to all group members
+    [Throws=ProtocolError]
+    sequence<string> send_group_message(string group_id, string content, MessagePriority? priority, string? reply_to_msg);
+
+    // Send to all group members with GroupSendOptions (ephemeral sends)
+    [Throws=ProtocolError]
+    sequence<string> send_group_message_with(string group_id, string content, GroupSendOptions options);
+
+    // Forward a message to all members of a group (preserves original sender attribution)
+    [Throws=ProtocolError]
+    sequence<string> forward_message_to_group(string original_message_json, string group_id, MessagePriority? priority);
+
+    // Invite a user to an MLS group
+    [Throws=ProtocolError]
+    void invite_to_group(string group_id, string invitee_user_id);
+
+    // Remove a member from an MLS group
+    [Throws=ProtocolError]
+    void remove_from_group(string group_id, string member_id);
+
+    // Leave an MLS group
+    [Throws=ProtocolError]
+    void leave_group(string group_id);
+
+    // List all MLS groups (excluding 1:1 sessions)
+    [Throws=ProtocolError]
+    sequence<string> list_groups();
+
+    // Get information about an MLS group
+    [Throws=ProtocolError]
+    MlsGroupInfo? get_group_info(string group_id);
+
+    // Whether a rich group send right now would seal its extras, and which
+    // members hold the gate closed (point-in-time, advisory)
+    [Throws=ProtocolError]
+    GroupRichReadiness group_rich_readiness(string group_id);
+
+    // Relay-side registration state of a group (point-in-time; transitions
+    // surface as the group_relay_sync_changed event)
+    [Throws=ProtocolError]
+    RelaySyncState group_relay_sync_state(string group_id);
+
+    // Register (or re-register) a group with the relay server on demand —
+    // the supported path before relay-dependent raw server commands
+    // (invite links). Outcome arrives as group_relay_sync_changed; returns
+    // true when the frame was queued or the group is already synced, false
+    // when relay grouping is disabled or Internet is unavailable
+    [Throws=ProtocolError]
+    boolean request_group_relay_registration(string group_id);
+
+    // Set a member's role in a group (admin only, broadcasts to all members)
+    [Throws=ProtocolError]
+    void set_member_role(string group_id, string user_id, string role);
+
+    // Get a member's role in a group
+    [Throws=ProtocolError]
+    string get_member_role(string group_id, string user_id);
+
+    // Get all member roles in a group (returns user_id -> role map)
+    [Throws=ProtocolError]
+    record<DOMString, string> get_group_roles(string group_id);
+
+    // Rename a group (admin only, broadcasts to all members)
+    [Throws=ProtocolError]
+    void rename_group(string group_id, string new_name);
+
+    // ========================================================================
+    // DEVICE LINKING (ADR 0042)
+    // ========================================================================
+
+    // Create this device's personal space (an MLS group holding only this
+    // user's devices, usable as a DataStore space), or return the one it
+    // has. Abandons any link attempt this device is waiting on
+    [Throws=ProtocolError]
+    string create_personal_space();
+
+    // This device's personal space id, or null when it has none
+    string? personal_space_id();
+
+    // Issue a one-time device link code (oplink1.<address>.<expiry>.<secret>)
+    // another device consumes to join the personal space, creating the space
+    // first if needed. ttl_secs defaults to 600 and must lie in 30..=3600.
+    // Codes live in memory only: a restart revokes every one
+    [Throws=ProtocolError]
+    string create_device_link_code(u32? ttl_secs);
+
+    // Consume a link code issued by another device, asking it to admit this
+    // device to its personal space. Returns the issuer's address. The
+    // outcome arrives as device_linked or device_link_refused
+    [Throws=ProtocolError]
+    string link_device_with_code(string code);
+
+    // Every device in the personal space, this one included, sorted; empty
+    // when this device has none
+    [Throws=ProtocolError]
+    sequence<string> list_linked_devices();
+
+    // Remove a device from the personal space. Naming this device leaves it
+    [Throws=ProtocolError]
+    void unlink_device(string device_address);
+
+    // Every device in the personal space with what each says about itself
+    // (ADR 0043): its name and when it was last active. Sorted by address;
+    // empty when this device has no personal space
+    [Throws=ProtocolError]
+    sequence<LinkedDevice> linked_devices();
+
+    // What this device calls itself in the personal space's device list, or
+    // null to clear it. Kept across restarts and spaces; at most 64 bytes
+    [Throws=ProtocolError]
+    void set_device_name(string? name);
+
+    // Block a user (silently drops all their messages, no notification sent)
+    [Throws=ProtocolError]
+    void block_user(string user_id);
+
+    // Unblock a previously blocked user
+    [Throws=ProtocolError]
+    void unblock_user(string user_id);
+
+    // Get list of currently blocked user IDs
+    [Throws=ProtocolError]
+    sequence<string> get_blocked_users();
+
+    // Check if a user is currently blocked
+    [Throws=ProtocolError]
+    boolean is_user_blocked(string user_id);
+
+};
+
+// ========================================================================
+// SERVICE SUBSCRIPTIONS (ADR 0035)
+// ========================================================================
+
+// How a topic treats its updates. Latest: state, one current value per key.
+// Log: events, every update in order, with an optional checkpoint.
+enum SubscriptionMode {
+    "Latest",
+    "Log",
+};
+
+// Who may subscribe to a service. Restricted (the default) asks the app
+// about every subscriber; AcceptAll admits every peer with a session; Rules
+// admits allow_peers and members of allow_groups and asks or refuses the
+// rest by rules_fallback.
+enum SubscriptionPolicyKind {
+    "Restricted",
+    "AcceptAll",
+    "Rules",
+};
+
+enum SubscriptionRulesFallback {
+    "Ask",
+    "Reject",
+};
+
+// Where a subscription stands. Pending: waiting for a session, a reply or
+// the provider's application. Active: accepted and within its lease.
+// Paused (the subscriber's side only): renewals went unanswered, and it
+// renews when the provider is seen again. Ended: nothing more is sent.
+enum SubscriptionState {
+    "Pending",
+    "Active",
+    "Paused",
+    "Ended",
+};
+
+// allow_peers, allow_groups and rules_fallback are read only for Rules, so
+// a Restricted or AcceptAll policy names its kind and nothing else.
+dictionary SubscriptionPolicyConfig {
+    SubscriptionPolicyKind kind = "Restricted";
+    sequence<string> allow_peers = [];
+    sequence<string> allow_groups = [];
+    SubscriptionRulesFallback rules_fallback = "Ask";
+};
+
+// What one publish_service_update did, per subscriber.
+dictionary ServicePublishReport {
+    // Active subscriptions on the topic.
+    u32 subscribers;
+    // Sent once over a live direct link.
+    u32 sent_live;
+    // Queued on the reliable ladder, across hops; a latest value replaces the
+    // one queued before it for its key.
+    u32 queued;
+    // Held back by the update interval; the newest value follows.
+    u32 coalesced;
+    // Not sealed (no confirmed session); the next renewal catches it up.
+    u32 failed;
+};
+
+// A subscription this device holds on another.
+dictionary ServiceSubscriptionInfo {
+    string sub_id;
+    string provider;
+    string service_id;
+    // The topic, or a pattern ("prefix*").
+    string topic;
+    SubscriptionMode mode;
+    SubscriptionState state;
+    // The latest keys asked for; empty for every key.
+    sequence<string> keys;
+    // The topics heard of: the topic itself, or each a pattern matched.
+    sequence<string> topics;
+};
+
+// A subscription another device holds on this one.
+dictionary ServiceSubscriberInfo {
+    string sub_id;
+    string subscriber;
+    string service_id;
+    string topic;
+    SubscriptionMode mode;
+    // Pending while the app decides, Active after.
+    SubscriptionState state;
+    string params;
+    // The latest keys the subscriber asked for; empty for every key.
+    sequence<string> keys;
+};
+
+// Standalone mesh services interface
+interface MeshServices {
+    [Throws=ProtocolError]
+    constructor(OfflineProtocol protocol);
+
+    [Throws=ProtocolError]
+    void register_service(string service_id, string version, record<DOMString, string> capabilities);
+
+    [Throws=ProtocolError]
+    boolean unregister_service(string service_id);
+
+    [Throws=ProtocolError]
+    string discover_services(string? service_id);
+
+    [Throws=ProtocolError]
+    string send_service_request(string provider, string service_id, string method, string body);
+
+    [Throws=ProtocolError]
+    string respond_to_service_request(string request_id, string requester, string service_id, string status, string body);
+
+    // Subscriptions (ADR 0035). Every subscription frame is sealed in the
+    // 1:1 MLS session, with no plaintext fallback. Returns the sub_id.
+    // `topic` may be a pattern, "prefix*" or "*": every matching topic in the
+    // mode, up to 64, each update naming its topic. `keys` limits a latest
+    // subscription to those keys (exact, or a prefix ending in "*"); empty
+    // for every key. The provider applies both.
+    [Throws=ProtocolError]
+    string subscribe_service(string provider, string service_id, string topic, SubscriptionMode mode, string params, sequence<string> keys);
+
+    [Throws=ProtocolError]
+    boolean unsubscribe_service(string sub_id);
+
+    // Asks the provider for the whole state again now.
+    [Throws=ProtocolError]
+    void resync_service_subscription(string sub_id);
+
+    [Throws=ProtocolError]
+    sequence<ServiceSubscriptionInfo> service_subscriptions();
+
+    [Throws=ProtocolError]
+    void set_service_subscription_policy(string service_id, SubscriptionPolicyConfig policy);
+
+    [Throws=ProtocolError]
+    void accept_service_subscription(string sub_id);
+
+    [Throws=ProtocolError]
+    void reject_service_subscription(string sub_id, string reason);
+
+    // Ends a subscription another device holds on this one.
+    [Throws=ProtocolError]
+    void end_service_subscription(string sub_id, string reason);
+
+    // With a key the topic is latest; without one it is log.
+    [Throws=ProtocolError]
+    ServicePublishReport publish_service_update(string service_id, string topic, string? key, string body);
+
+    [Throws=ProtocolError]
+    void set_service_topic_checkpoint(string service_id, string topic, string body);
+
+    [Throws=ProtocolError]
+    void clear_service_topic(string service_id, string topic);
+
+    [Throws=ProtocolError]
+    sequence<ServiceSubscriberInfo> service_subscribers(string? service_id);
+};
+
+// ========================================================================
+// REPLICATED DOCUMENTS (data layer)
+// ========================================================================
+
+// A document store over the protocol's spaces.
+//
+// Construction follows MeshServices: it wraps a live OfflineProtocol rather
+// than being handed out by one, because a returned-object pattern exists
+// nowhere else in this UDL and would be a new lifetime contract to maintain
+// in three bindings.
+//
+// Requires initialize_mls to have run and data_enabled to be set. Documents
+// are sealed at rest with the same per-install record key as every other
+// protocol-state category, and that key is minted during initialize_mls.
+//
+// Values cross as a JSON-encoded kind/value pair (see map_set below), rather
+// than as a variant type or as six parallel optional scalars, so the surface
+// stays flat and adding a value kind later does not reshape every binding.
+interface DataStore {
+    [Throws=ProtocolError]
+    constructor(OfflineProtocol protocol);
+
+    // Point documents at a backend of the application's choosing.
+    //
+    // The whole bring-your-own-storage path. Protocol secrets stay where
+    // they are; only documents move. Sealing sits above this seam, so the
+    // adapter is handed sealed bytes and never sees document content.
+    //
+    // An application that uses this must call wipe_all() on logout:
+    // wipePersistedState clears the account directory of the DEFAULT
+    // provider, which a custom backend is not inside.
+    [Name=with_storage, Throws=ProtocolError]
+    constructor(OfflineProtocol protocol, ProtocolStateStorageProvider storage);
+
+    [Throws=ProtocolError]
+    void create_doc(string space_id, string doc_id);
+
+    // Drop this device's copy, leaving the peers' copies alone.
+    //
+    // Eviction rather than removal: it reclaims what the document occupies
+    // here and records nothing about the name, so the next version exchange
+    // with a replica that still holds it recreates and refills it. That is
+    // the right call for a cache and the wrong one for content somebody
+    // wants gone from the room, which is what remove_doc is for.
+    [Throws=ProtocolError]
+    void delete_doc(string space_id, string doc_id);
+
+    // Remove a document from every replica of its space.
+    //
+    // Records the version the document stood at, then deletes it here and
+    // tells the space. A replica whose copy that version covers deletes it
+    // too; a replica holding an edit made concurrently with the removal
+    // keeps its copy and hands the document back, contents and all, because
+    // that edit's history is those contents. An edit therefore beats a
+    // removal whichever happened first, and the pair never produces a
+    // half-emptied document.
+    //
+    // Removing a name this device does not hold does nothing: there is no
+    // version to record, and no content to name.
+    //
+    // Re-using the name afterwards is not fenced off: a replica that kept
+    // the old contents past the removal merges them into the new document,
+    // and a replica on an older build merges the new contents into its old
+    // copy. Give new content a fresh name.
+    [Throws=ProtocolError]
+    void remove_doc(string space_id, string doc_id);
+
+    // Remove every document a space holds, from every replica of it.
+    //
+    // Each document is attempted even after one fails, and the first error
+    // is what the caller hears.
+    [Throws=ProtocolError]
+    void remove_space(string space_id);
+
+    // The documents this device wants from its peers in one space.
+    //
+    // Each pattern is a document name, optionally ending in `*` to match a
+    // prefix. `["*"]` is everything and is the default; an empty list is
+    // nothing. At most 32 patterns per space.
+    //
+    // Two halves. Toward a peer it is carried in every version offer, so the
+    // peer sends nothing else: that is the traffic saving, and it needs the
+    // peer to read it. Locally it is a refusal, so a document outside it is
+    // never stored however it arrives, which is what makes a narrowing mean
+    // something against a peer that ignores the request.
+    //
+    // Not persisted: declare it at launch, before start(). Narrowing does not
+    // delete what is already held; widening asks the peers for what it adds.
+    [Throws=ProtocolError]
+    void set_interest(string space_id, sequence<string> patterns);
+
+    [Throws=ProtocolError]
+    sequence<string> list_docs(string space_id);
+
+    [Throws=ProtocolError]
+    sequence<string> list_spaces();
+
+    // Values cross as JSON, symmetric with map_get_json below and with the
+    // way events cross this boundary. Shape: {"kind":"text","value":"..."}
+    // where kind is one of null, bool, int, float, text, bytes (a bytes value
+    // is a JSON array of byte values). A flat scalar surface would have meant
+    // six parallel optional arguments in four languages.
+    //
+    // An attachment is the one kind that is not {kind, value}, because it is
+    // a reference rather than a value:
+    // {"kind":"attachment","hash":"<64 lowercase hex>","size":N} with
+    // optional "name" and "mime". It can come back out of map_get_json too,
+    // so a reader switching on kind has to handle it.
+    [Throws=ProtocolError]
+    void map_set(string space_id, string doc_id, string collection, string key, string value_json);
+
+    [Throws=ProtocolError]
+    void map_delete(string space_id, string doc_id, string collection, string key);
+
+    // The value as JSON, or null when the key is absent.
+    [Throws=ProtocolError]
+    string? map_get_json(string space_id, string doc_id, string collection, string key);
+
+    // Same JSON value shape as map_set.
+    [Throws=ProtocolError]
+    void list_push(string space_id, string doc_id, string collection, string value_json);
+
+    [Throws=ProtocolError]
+    void list_delete(string space_id, string doc_id, string collection, u32 index, u32 count);
+
+    [Throws=ProtocolError]
+    u32 list_len(string space_id, string doc_id, string collection);
+
+    // Positions are character offsets, not byte offsets.
+    [Throws=ProtocolError]
+    void text_insert(string space_id, string doc_id, string collection, u32 position, string text);
+
+    [Throws=ProtocolError]
+    void text_delete(string space_id, string doc_id, string collection, u32 position, u32 count);
+
+    [Throws=ProtocolError]
+    string text_value(string space_id, string doc_id, string collection);
+
+    [Throws=ProtocolError]
+    void counter_increment(string space_id, string doc_id, string collection, double amount);
+
+    [Throws=ProtocolError]
+    double counter_value(string space_id, string doc_id, string collection);
+
+    // The document's current state as plain JSON. Half of the escape hatch:
+    // an application can always take its data and leave.
+    [Throws=ProtocolError]
+    string doc_json(string space_id, string doc_id);
+
+    // The document's full history, engine-encoded. The other half.
+    [Throws=ProtocolError]
+    bytes export_raw(string space_id, string doc_id);
+
+    // Persist pending edits. Edits batch before they reach a record, so an
+    // application that must know a change is durable calls this.
+    [Throws=ProtocolError]
+    void flush(string space_id, string doc_id);
+
+    [Throws=ProtocolError]
+    void flush_all();
+
+    // The compacted size of a document, in bytes.
+    [Throws=ProtocolError]
+    u64 doc_size(string space_id, string doc_id);
+
+    // Delete every record the data layer owns. The logout path for an
+    // application that configured its own backend.
+    //
+    // Only durable once replication has stopped, and it removes nothing from
+    // anybody else. A wipe leaves no removal records behind (it has to,
+    // because a logout must leave a custom backend empty), so a peer cannot
+    // tell a wiped space from one this device has never seen, and on a
+    // running engine with live sessions its next version offer recreates and
+    // refills every document. Stopping covers it only while it stays
+    // stopped: the peer still holds them, so they return when replication
+    // resumes. This clears the device; remove_space is what clears the
+    // room.
+    [Throws=ProtocolError]
+    void wipe_all();
+
+    // ---- attachments ---------------------------------------------------
+    //
+    // Blob bytes never enter a document and never enter protocol state. A
+    // document holds a reference (a SHA-256, a size, a name) and the bytes
+    // travel the media path, which already does windowing, per-transport
+    // chunk sizing, ACK and retry.
+    //
+    // The consequence for an application is that IT owns the bytes. The SDK
+    // cannot answer a peer's request on its own, because it never kept a
+    // copy; it asks, through DataAttachmentRequested.
+
+    // The address of some bytes, in the spelling a reference uses.
+    //
+    // Write the result into a document as
+    // {"kind":"attachment","hash":"...","size":N} via map_set. Computing it
+    // anywhere else risks a second spelling of the same hash, and two
+    // spellings of one address are two addresses.
+    //
+    // Blobs are `bytes`, not `sequence<u8>`, for the reason spelled out on
+    // ProtocolStateStorageProvider above: an attachment is the one payload on
+    // this interface that reaches megabytes, and `sequence<u8>` would box
+    // every one of them on Kotlin.
+    string attachment_hash(bytes data);
+
+    // Ask the peer a 1:1 space is named after for the bytes behind a
+    // reference.
+    //
+    // Pull rather than push, because a space may reference more bytes than a
+    // phone wants over Bluetooth: the decision to spend that belongs to the
+    // application, per blob, when somebody opens one. The answer arrives as
+    // DataAttachmentReceived or DataAttachmentUnavailable, never inline.
+    //
+    // A group space is refused here and answered by fetch_attachment_from:
+    // a reference replicates to everybody and says nothing about who holds
+    // the bytes, so a group fetch names the member.
+    [Throws=ProtocolError]
+    void fetch_attachment(string space_id, string hash);
+
+    // Answer a peer's request with the bytes.
+    //
+    // Refuses bytes that do not hash to `hash`, so a mistake is reported to
+    // the application that made it while it still has the file in hand,
+    // rather than travelling the whole media path to be refused elsewhere.
+    [Throws=ProtocolError]
+    void provide_attachment(string space_id, string peer_id, string hash, bytes data);
+
+    // Tell a peer their request will not be answered.
+    //
+    // A real answer rather than silence. A reference outlives the bytes it
+    // names, so a peer holding a reference and no blob is ordinary; without
+    // this the asking side cannot tell that from a slow peer and shows
+    // somebody a spinner that never resolves.
+    [Throws=ProtocolError]
+    void decline_attachment(string space_id, string peer_id, string hash);
+
+    // Ask one member of a group for the bytes behind a reference.
+    //
+    // The bytes come back as frames under the group key, so this needs no
+    // pairwise session with that member, and they are bounded at 1 MiB:
+    // anything larger travels over a 1:1 session instead, and the holder is
+    // told so at the call rather than halfway through.
+    //
+    // The SDK does not try members in turn. Each miss costs the whole
+    // silence timeout, so a reference nobody holds would spend one per
+    // member; the application knows who wrote the reference.
+    [Throws=ProtocolError]
+    void fetch_attachment_from(string space_id, string peer_id, string hash);
+};
+
+// BLE fragment for outgoing data
+dictionary BleFragment {
+    string recipient_id;
+    sequence<u8> data;
+};
+
+// Who currently holds the global protocol mutex, and for how long. Readable
+// while the lock is held — that is the only time it is useful — because it
+// takes a separate leaf mutex. Bridges use it to attribute a slow FFI call to
+// its actual holder, which platform hang reports cannot do: an Android ANR dump
+// carries only JVM threads.
+dictionary ProtocolLockDiagnostics {
+    boolean held;
+    string holder_location;
+    string holder_thread;
+    u64 held_for_ms;
+};
+
+// Internet message for outgoing data. control_op tags server-plane control
+// frames the platform bridge must translate to (or mirror as) relay-native
+// messages instead of an opaque SendMessage: conn_req / conn_acc / conn_rej /
+// conn_can (replace), group_relay_register / group_relay_broadcast (replace),
+// group_mls_leave (send verbatim AND send one relay-native LeaveGroup).
+// control_payload is the JSON after the internal prefix (empty for
+// payload-less ops). Null control_op = normal traffic, send verbatim.
+dictionary InternetMessage {
+    string message_id;
+    string recipient_id;
+    sequence<u8> data;
+    string? reply_to_msg;
+    string? control_op;
+    string? control_payload;
+};
+
+// WiFi Direct message for outgoing data
+dictionary WifiDirectMessage {
+    string recipient_id;
+    sequence<u8> data;
+};
+
+// One fast-link instruction for the platform (ADR 0038). `kind` is `host`,
+// `join` or `close`; the optional fields are set for the kinds that use
+// them. `expires_in_ms` is how long the platform has to bring the network up
+// (`host`) or prove the stream (`join`), and zero on `close`.
+dictionary FastLinkDirective {
+    string kind;
+    string link_id;
+    string peer_id;
+    string? ssid;
+    string? passphrase;
+    string? host;
+    u16? port;
+    u64 expires_in_ms;
+    string? reason;
+};
+
+// A WebRTC Direct listener's dial code (ADR 0039). `fragment` is the whole
+// code, `op-direct=1&...` without the `#`: append it to the page's URL after
+// a `#`, or show it as a QR code. It never goes in a query string or a path,
+// where a web server would log the listener's address and password. `host`,
+// `port` and `address` are the listener's socket and this device's address,
+// as the code names them, for display.
+dictionary WebrtcDirectCode {
+    string fragment;
+    string host;
+    u16 port;
+    string address;
+};
+
+// A datagram for the platform to send from the listener's socket.
+dictionary WebrtcDirectDatagram {
+    string destination_ip;
+    u16 destination_port;
+    sequence<u8> data;
+};
+
+// What a WebRTC Direct listener reports.
+enum WebrtcDirectEventKind {
+    // A dial's preamble verified: `address` is the address it derived, never
+    // a claimed one, and `remote_ip:remote_port` is where the dial's first
+    // check came from (for the per-remote-IP cap, never an identity).
+    "Proved",
+    // One message body, `data`, from a proved stream.
+    "Body",
+    // A proved stream ended, for any reason, including the platform's own
+    // close. Exactly once per proved stream, never for one that was not.
+    "Closed",
+};
+
+// One listener event. `stream` names the stream in every kind; `address`,
+// `remote_ip` and `remote_port` are set on `Proved` only, `data` on `Body`
+// only.
+dictionary WebrtcDirectEvent {
+    WebrtcDirectEventKind kind;
+    u64 stream;
+    string? address;
+    string? remote_ip;
+    u16? remote_port;
+    sequence<u8>? data;
+};
+
+// What a real-time link reports.
+enum RealtimeEventKind {
+    // The link is up, and what was queued is on its way.
+    "Open",
+    // A value, `data`, newer than any delivered for `key`.
+    "Latest",
+    // The next reliable message, `data`.
+    "Reliable",
+    // The link is over, exactly once, with a `reason`: `closed` (this device),
+    // `lost`, `failed`, `declined`, `no_answer` or `blocked`. An application
+    // that forwards keys releases the ones it holds down here.
+    "Ended",
+};
+
+// One real-time link event.
+dictionary RealtimeEvent {
+    RealtimeEventKind kind;
+    u8? key;
+    sequence<u8>? data;
+    string? reason;
+};
+
+// The signed proof a device presents to attach to a gateway: everything
+// DeclareAddress needs, already committed to the offline-gateway-addr-v1
+// domain and the gateway's own challenge.
+dictionary GatewayAddressDeclaration {
+    string address;
+    sequence<u8> public_key;
+    sequence<u8> signature;
+};
+
+// Reticulum message for outgoing data
+dictionary ReticulumMessage {
+    string message_id;
+    string recipient_id;
+    sequence<u8> data;
+    string? reply_to_msg;
+};
+
+// Nostr message for outgoing data
+dictionary NostrMessage {
+    string message_id;
+    string event_id;
+    string event_json;
+};
+
+// A relay query the platform should issue on the transport's behalf, to fetch
+// a peer's published key-package records. `query_id` is also the NIP-01
+// subscription id: the platform must use it verbatim so inbound events route
+// back to the right request.
+dictionary NostrQuery {
+    string query_id;
+    string req_json;
+};
