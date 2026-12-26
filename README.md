@@ -1,6 +1,6 @@
-# The Offline Protocol SDK from Blood
+# The Offline Protocol SDK for Blood
 
-Blood bindings for the [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk):
+[Blood](https://github.com/anomalyco/blood) bindings for the [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk):
 offline-first messaging over a mesh, with end-to-end encryption. They call the SDK's
 [C API](https://github.com/Offline-Protocol/offline-protocol-sdk/blob/main/docs/bridges/c.md), and
 every method, record and enum of its interface definition has a typed counterpart here.
@@ -8,46 +8,51 @@ every method, record and enum of its interface definition has a typed counterpar
 > **Experimental.** Blood is pre-alpha, so a new Blood release can break these bindings, and their API
 > may change too. Don't use them in production yet.
 
-Made for SDK 0.36.0 and Blood 0.0.23. Tested on macOS arm64. The Linux setup is written but hasn't
-been run yet, and Windows isn't set up.
-
 This package has the engine only. It doesn't include Bluetooth, internet relay or Wi-Fi transports, so
 your app has to carry the bytes between devices itself.
 
-## Use it
+## Requirements
 
-Add the package. It calls C, so it needs `allow_ffi`:
+- macOS 15 or later on Apple silicon. The Linux setup (x86-64 and arm64, glibc 2.34 or later) is
+  written but hasn't been run yet, and Windows isn't set up.
+- Blood 0.0.23, the version this release is made for. It comes with SDK 0.36.0.
+- What Blood uses to link your program: Apple's command line tools (`xcode-select --install`) on
+  macOS, Clang 16 or later on Linux.
 
-```blood
-Package {
-    name: "app"
-    entry: "app.main"
-    caps: [.Stdio]
-    deps: [
-        Dep {
-            name: "offline_protocol"
-            source: .Git { url: "https://github.com/Offline-Protocol/offline-protocol-blood.git", tag: "v0.36.0" }
-            allow_ffi: true
-        }
-    ]
-    // Where your program finds the native library when it's built.
-    ffi: Ffi {
-        macos: Link { ld_flags: ["-Lvendor/lib"] }
-        linux: Link { ld_flags: ["-Lvendor/lib"] }
-    }
-}
+You don't need Rust: the native library is downloaded prebuilt.
+
+## Install
+
+Add the package to your app:
+
+```sh
+blood pkg add github:Offline-Protocol/offline-protocol-blood@v0.36.0 --name offline_protocol --allow-ffi
 ```
 
-Then get the native library, from a checkout of this repository. It downloads the SDK's release and
-checks its SHA-256:
+`--allow-ffi` is needed because the package links native code, which runs with your program's
+privileges.
+
+The native library isn't in the package, so get it from a checkout of this repository. The script
+downloads the SDK's release and checks its SHA-256:
 
 ```sh
 scripts/fetch-native.sh --to /path/to/app/vendor/lib
 ```
 
+Then tell your app's `package.blood` where to find it when it's built:
+
+```blood
+    ffi: Ffi {
+        macos: Link { ld_flags: ["-Lvendor/lib"] }
+        linux: Link { ld_flags: ["-Lvendor/lib"] }
+    }
+```
+
 On macOS a program looks for the library next to itself, then in a `lib` folder next to itself, then
 in `/usr/local/lib`. On Linux it looks in `/usr/local/lib` and wherever the system's loader does
 (`LD_LIBRARY_PATH`, `ldconfig`).
+
+## Use
 
 ```blood
 namespace app
@@ -86,6 +91,7 @@ pub fn main() -> u8 {
 
 [`examples/quickstart`](examples/quickstart/main.blood) goes on from there: storage, starting, and
 two engines exchanging an encrypted message. Run it with `blood run quickstart.main`.
+`blood map 'offline_protocol.*' --docs` lists the API from your app.
 
 ## What to know
 
@@ -126,8 +132,8 @@ To test a library you built: `scripts/fetch-native.sh --from ../offline-protocol
 python3 tools/generate.py --sdk ../offline-protocol-sdk
 ```
 
-Then set the version in `SDK_VERSION`, `package.blood` and `tests/engine_tests.blood`, and run
-`scripts/fetch-native.sh` and the tests again. The contract tests call every generated function against
+Then set the version in `SDK_VERSION`, `package.blood`, `tests/engine_tests.blood` and this file, and
+run `scripts/fetch-native.sh` and the tests again. The contract tests call every generated function against
 the real library, so a method, parameter or result that no longer matches fails by name.
 `python3 tools/generate.py --check` fails when the generated files are stale.
 
